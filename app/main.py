@@ -1,0 +1,104 @@
+"""
+FastAPI entrypoint — OpenAI-compatible /v1/chat/completions.
+Zero app changes required: just swap the base URL.
+"""
+import os
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, Request, Header
+from fastapi.responses import JSONResponse
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from starlette.responses import Response
+import structlog
+
+from app.config import get_settings
+from app.models import ChatCompletionRequest
+from app.proxy import handle
+from app.rules.engine import load_rules
+from app.db import close_engine
+
+logger = structlog.get_logger()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    # Set provider API keys for LiteLLM
+    if settings.anthropic_api_key:
+        os.environ["ANTHROPIC_API_KEY"] = settings.anthropic_api_key
+    if settings.openai_api_key:
+        os.environ["OPENAI_API_KEY"] = settings.openai_api_key
+    if settings.gemini_api_key:
+        os.environ["GEMINI_API_KEY"] = settings.gemini_api_key
+    if settings.mistral_api_key:
+        os.environ["MISTRAL_API_KEY"] = settings.mistral_api_key
+
+    # Load routing rules from DB
+    await load_rules()
+    logger.info("llm_gateway_started", port=settings.gateway_port)
+    yield
+    await close_engine()
+
+
+app = FastAPI(
+    title="LLM Gateway",
+    description="Universal LLM proxy with intelligent routing, semantic caching, token optimization, and observability.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(
+    body: ChatCompletionRequest,
+    x_user_id: str | None = Header(None),
+    x_session_id: str | None = Header(None),
+    x_tag: str | None = Header(None),
+    x_latency_critical: str | None = Header(None),
+):
+    # Inject gateway headers into request
+    if x_user_id:
+        body.user_id = x_user_id
+    if x_session_id:
+        body.session_id = x_session_id
+    if x_tag:
+        body.tag = x_tag
+    if x_latency_critical and x_latency_critical.lower() == "true":
+        body.latency_critical = True
+
+    try:
+        response = await handle(body)
+        return JSONResponse(content=response)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        logger.error("unhandled_error", error=str(e))
+        raise HTTPException(status_code=500, detail="Internal gateway error")
+
+
+@app.get("/metrics")
+async def metrics():
+    from app.telemetry.metrics import REGISTRY
+    data = generate_latest(REGISTRY)
+    return Response(content=data, media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "version": "1.0.0"}
+
+
+@app.post("/admin/rules/reload")
+async def reload_rules():
+    await load_rules()
+    return {"status": "reloaded"}
+
+
+@app.get("/admin/providers")
+async def list_providers():
+    from app.providers.registry import _DEFAULT_PROVIDERS
+    return [
+        {"provider": p.provider, "model_id": p.model_id, "tier": p.tier,
+         "cost_per_m_input": p.cost_per_m_input, "context_window": p.context_window}
+        for p in _DEFAULT_PROVIDERS
+    ]
