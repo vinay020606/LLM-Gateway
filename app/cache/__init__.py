@@ -1,3 +1,3 @@
-from app.cache import exact, semantic
+from app.cache import semantic
 
-__all__ = ["exact", "semantic"]
+__all__ = ["semantic"]

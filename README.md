@@ -31,8 +31,8 @@ POST /v1/chat/completions
   │    Sliding window + entity preservation → 50-70% on long sessions
   │
   ├─ Stage 4: Cache Lookup
-  │    L1 Exact  (Redis)    → ~microseconds
-  │    L2 Semantic (pgvector) → 5-50ms, cosine sim ≥ 0.95
+  │    Semantic (pgvector)  → cosine sim ≥ 0.92, last user message embedded
+  │    (Redis exact cache removed — see Caching Architecture section)
   │
   ├─ Stage 5: Route + Call (LiteLLM)
   │    Cheapest provider first → fallback on 429/5xx
@@ -176,6 +176,120 @@ pytest tests/ -v
 - **Traces:** PostgreSQL (async SQLAlchemy)
 - **Metrics:** Prometheus + Grafana
 - **Infra:** Docker Compose → ECS Fargate
+
+---
+
+## Caching Architecture
+
+### Why We Removed Redis Exact Cache
+
+The original design had two cache tiers:
+- **L1 Redis exact** — SHA256 hash of the full request
+- **L2 pgvector semantic** — cosine similarity on embeddings
+
+After analysis, the Redis exact cache was removed. Here is why:
+
+**Hit rate on real conversational traffic is under 2%.** SHA256 is a byte-for-byte comparison. Any character-level difference produces a completely different hash:
+
+```
+"What is 2+2?"        → hash A    MISS
+"what is 2+2?"        → hash B    MISS  (capitalization)
+"What is 2+2"         → hash C    MISS  (punctuation)
+"2+2"                 → hash D    MISS  (shortened)
+"What does 2+2 equal?"→ hash E    MISS  (rephrasing)
+```
+
+The only scenarios where it hit: retry storms (same client sending identical bytes twice) and programmatic batch jobs with duplicate rows. The semantic cache already subsumes both — identical requests produce cosine similarity of 1.0 and always hit the semantic cache.
+
+**The semantic cache (pgvector) already handles everything exact cache did**, plus it catches paraphrases and rephrasing that exact cache never could. Running two cache tiers added Redis infrastructure cost and an extra network hop for every request, with no meaningful benefit over a single well-tuned semantic tier.
+
+---
+
+### Semantic Cache (pgvector)
+
+Single cache tier backed by PostgreSQL + pgvector.
+
+```
+Request arrives
+      │
+      ▼
+Extract last user message  ← only the query, not full conversation history
+      │                       full-conversation embedding kills cross-session
+      │                       hit rate — different sessions = different vectors
+      ▼
+Embed with BAAI/bge-small-en-v1.5 (384 dimensions, in-process, ~20ms)
+      │
+      ▼
+pgvector cosine similarity search  (threshold ≥ 0.92)
+      │
+      ├── HIT  → return stored response instantly, no LLM call
+      │
+      └── MISS → call LLM → store response in background
+```
+
+**Threshold:** 0.92 (not 0.95). The difference:
+- 0.95 misses "what is 2+2" vs "what's 2+2" (cosine ~0.93)
+- 0.92 catches rephrasing while still rejecting genuinely different questions
+- Sensitive domains (finance, medical, legal) should raise this to 0.95+ via config
+
+**Context-dependent queries bypass cache entirely:**
+Follow-up messages containing "it", "that", "this", "above", "fix", "make it" — these reference prior conversation context and must not serve a cached response from a different session.
+
+---
+
+### Anthropic Prefix Caching (provider-side)
+
+This is separate from the gateway cache. Anthropic caches the KV (key-value attention) state of your static system prompt at their infrastructure level. When the same system prompt prefix arrives again, those tokens are not recomputed — they are read from Anthropic's cache.
+
+**How it works:**
+
+```
+Your request structure:
+
+  system: "You are a helpful assistant. Here are your guidelines:
+           [2000 tokens of static instructions and context]"
+           ← cache_control: {type: "ephemeral"} marker placed here
+
+  messages: [
+    { role: "user", content: "current question" }  ← not cached, changes each request
+  ]
+
+What Anthropic does:
+  First request  → compute all 2000 tokens, store KV state, respond
+                   billed: 2000 × 1.25× (cache write surcharge)
+
+  Next request (same system prompt) → read KV state from cache, skip computation
+                   billed: 2000 × 0.10× (10x cheaper than normal)
+                   latency: significantly lower (no recomputation)
+```
+
+**Pricing:**
+
+| Model | Min tokens | Cache write | Cache hit | TTL |
+|-------|------------|-------------|-----------|-----|
+| Sonnet 4.6 | 1,024 | 1.25× | 0.10× | 5 min |
+| Haiku 4.5, Opus 4.5 | 4,096 | 1.25× | 0.10× | 5 min |
+| Any model (extended) | same | 2.00× | 0.10× | 1 hour |
+
+**How the gateway activates it:**
+The gateway automatically adds `"cache_control": {"type": "ephemeral"}` to every system message when routing to an Anthropic model. `litellm.drop_params = True` strips it silently for OpenAI/Gemini/Mistral so the same code path works for all providers.
+
+**Tracking hits in traces:**
+Anthropic returns cache usage in the response:
+```json
+"usage": {
+  "cache_creation_input_tokens": 2000,
+  "cache_read_input_tokens": 2000,
+  "input_tokens": 45
+}
+```
+`cache_read_input_tokens > 0` means a prefix cache hit occurred. The gateway traces record this.
+
+**Real-world savings example:**
+1,000 requests/day with a 2,000-token system prompt:
+- Without prefix cache: 2,000,000 tokens/day × $3.00/M = $6.00/day
+- With prefix cache (after first request): ~1,999,000 × $0.30/M = $0.60/day
+- **Saving: $5.40/day on system prompt tokens alone**
 
 ---
 

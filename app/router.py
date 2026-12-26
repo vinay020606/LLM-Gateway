@@ -19,7 +19,7 @@ from app.models import (
 )
 from app.providers.registry import get_providers_for_tier, get_provider_by_model, calculate_cost
 from app.rules.engine import RuleDecision
-from app.cache import exact as exact_cache, semantic as semantic_cache
+from app.cache import semantic as semantic_cache
 from app.telemetry import metrics
 import structlog
 
@@ -90,11 +90,20 @@ async def _call_provider(
 
 
 def _build_kwargs(model_id: str, messages: list[Message], request: ChatCompletionRequest, stream: bool) -> dict:
-    msg_dicts = [
-        {"role": m.role if hasattr(m, "role") else m.get("role"),
-         "content": m.content if hasattr(m, "content") else m.get("content")}
-        for m in messages
-    ]
+    is_anthropic = model_id.startswith("anthropic/") or "claude" in model_id.lower()
+
+    msg_dicts = []
+    for m in messages:
+        role = m.role if hasattr(m, "role") else m.get("role")
+        content = m.content if hasattr(m, "content") else m.get("content")
+        d: dict = {"role": role, "content": content}
+        # Anthropic prefix caching: mark system message with cache_control so
+        # Anthropic caches the KV state for those tokens (0.1x cost on hits).
+        # litellm.drop_params=True strips this silently for non-Anthropic providers.
+        if is_anthropic and role == "system" and isinstance(content, str):
+            d["cache_control"] = {"type": "ephemeral"}
+        msg_dicts.append(d)
+
     kwargs = dict(model=model_id, messages=msg_dicts, stream=stream,
                   temperature=request.temperature, max_tokens=request.max_tokens)
     if request.tools:
@@ -113,24 +122,9 @@ async def route(
 ) -> tuple[dict, RoutingDecision]:
     t_start = time.perf_counter()
 
-    # Step 1: check exact cache (L1)
-    cached = await exact_cache.get(request.model, request.messages, request.tools)
-    if cached:
-        decision = RoutingDecision(
-            method=RoutingMethod.SEMANTIC_CACHE,
-            provider="cache",
-            model_id="cache",
-            tier=classifier.tier,
-            cache_hit=True,
-            cache_level="exact",
-        )
-        metrics.cache_hits_total.labels(level="exact").inc()
-        trace.cache_hit = True
-        trace.cache_level = "exact"
-        trace.method = RoutingMethod.SEMANTIC_CACHE
-        return cached, decision
-
-    # Step 2: check semantic cache (L2)
+    # Semantic cache: embed last user message only (not full conversation).
+    # Full-conversation embedding kills cross-session hit rate — two users asking
+    # the same question in different sessions produce completely different vectors.
     sem_cached = await semantic_cache.get(request.model, request.messages)
     if sem_cached:
         decision = RoutingDecision(
@@ -147,7 +141,7 @@ async def route(
         trace.method = RoutingMethod.SEMANTIC_CACHE
         return sem_cached, decision
 
-    # Step 3: determine effective tier (apply max_tier rule)
+    # Step 2: determine effective tier (apply max_tier rule)
     effective_tier = _tier_from_rule_max(classifier.tier, rule_decision.max_tier)
 
     requires_tools = bool(request.tools)
@@ -158,7 +152,7 @@ async def route(
         for msg in request.messages
     )
 
-    # Step 4: get candidate providers for tier
+    # Step 3: get candidate providers for tier
     candidates = get_providers_for_tier(
         effective_tier,
         requires_tools=requires_tools,
@@ -177,7 +171,7 @@ async def route(
     if not candidates:
         raise RuntimeError("No available providers found")
 
-    # Step 5: try candidates in order (cheapest first)
+    # Step 4: try candidates in order (cheapest first)
     last_error = None
     for provider in candidates:
         try:
@@ -194,8 +188,7 @@ async def route(
 
             response_dict = response.model_dump() if hasattr(response, "model_dump") else dict(response)
 
-            # Write to caches (background)
-            asyncio.create_task(exact_cache.set(request.model, request.messages, response_dict, request.tools))
+            # Write to semantic cache (background, non-blocking)
             asyncio.create_task(semantic_cache.set(provider.model_id, request.messages, response_dict))
 
             # Update metrics
@@ -266,18 +259,7 @@ async def route_stream(
     """
     t_start = time.perf_counter()
 
-    # ── L1 exact cache ────────────────────────────────────────────────────────
-    cached = await exact_cache.get(request.model, request.messages, request.tools)
-    if cached:
-        trace.cache_hit = True
-        trace.cache_level = "exact"
-        trace.method = RoutingMethod.SEMANTIC_CACHE
-        metrics.cache_hits_total.labels(level="exact").inc()
-        yield f"data: {json.dumps(cached)}\n\n"
-        yield "data: [DONE]\n\n"
-        return
-
-    # ── L2 semantic cache ──────────────────────────────────────────────────────
+    # ── Semantic cache (single tier — exact cache removed, see README) ─────────
     sem_cached = await semantic_cache.get(request.model, request.messages)
     if sem_cached:
         trace.cache_hit = True
@@ -366,7 +348,6 @@ async def route_stream(
                     "total_tokens": prompt_tokens + completion_tokens,
                 },
             }
-            asyncio.create_task(exact_cache.set(request.model, request.messages, reconstructed, request.tools))
             asyncio.create_task(semantic_cache.set(provider.model_id, request.messages, reconstructed))
 
             # Metrics

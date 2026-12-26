@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLM Gateway: Caching & Prompt Minification — Research & Proposed Solution</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Georgia', serif;
+    font-size: 15px;
+    line-height: 1.7;
+    color: #111;
+    background: #fff;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 48px 32px 80px;
+  }
+  h1 { font-size: 26px; font-weight: bold; border-bottom: 2px solid #111; padding-bottom: 12px; margin-bottom: 8px; }
+  h2 { font-size: 19px; font-weight: bold; margin-top: 48px; margin-bottom: 16px; border-bottom: 1px solid #ccc; padding-bottom: 6px; }
+  h3 { font-size: 15px; font-weight: bold; margin-top: 28px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
+  p { margin-bottom: 14px; }
+  ul, ol { margin: 0 0 14px 24px; }
+  li { margin-bottom: 6px; }
+  code {
+    font-family: 'Courier New', monospace;
+    font-size: 13px;
+    background: #f4f4f4;
+    border: 1px solid #ddd;
+    padding: 1px 5px;
+    border-radius: 2px;
+  }
+  pre {
+    font-family: 'Courier New', monospace;
+    font-size: 12.5px;
+    background: #f4f4f4;
+    border: 1px solid #ccc;
+    border-left: 3px solid #111;
+    padding: 16px 18px;
+    margin: 16px 0;
+    overflow-x: auto;
+    line-height: 1.5;
+    white-space: pre;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 16px 0 24px;
+    font-size: 13.5px;
+  }
+  th {
+    background: #111;
+    color: #fff;
+    padding: 8px 12px;
+    text-align: left;
+    font-weight: bold;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #ddd;
+    vertical-align: top;
+  }
+  tr:nth-child(even) td { background: #fafafa; }
+  .label {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    padding: 2px 7px;
+    border: 1px solid #111;
+    margin-right: 8px;
+    vertical-align: middle;
+  }
+  .label-invert {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    padding: 2px 7px;
+    background: #111;
+    color: #fff;
+    margin-right: 8px;
+    vertical-align: middle;
+  }
+  .callout {
+    border: 1px solid #111;
+    padding: 14px 18px;
+    margin: 20px 0;
+    background: #f9f9f9;
+  }
+  .callout-title {
+    font-size: 11px;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin-bottom: 8px;
+    border-bottom: 1px solid #ccc;
+    padding-bottom: 6px;
+  }
+  .gap { border: 1px solid #111; border-left: 4px solid #111; padding: 12px 16px; margin: 16px 0; }
+  .proposed { border: 2px solid #111; padding: 14px 18px; margin: 16px 0; }
+  .proposed-title { font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 10px; }
+  .toc { border: 1px solid #ccc; padding: 16px 20px; margin: 24px 0; background: #fafafa; }
+  .toc ol { margin-left: 20px; }
+  .toc li { margin-bottom: 4px; font-size: 14px; }
+  hr { border: none; border-top: 1px solid #ddd; margin: 40px 0; }
+  .footnote { font-size: 12px; color: #555; border-top: 1px solid #eee; margin-top: 48px; padding-top: 16px; }
+</style>
+</head>
+<body>
+
+<h1>LLM Gateway: Caching &amp; Prompt Minification</h1>
+<p style="color:#555;font-size:13px;">Research findings &amp; proposed architecture — December 2026</p>
+
+<div class="toc">
+  <div style="font-size:12px;font-weight:bold;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:10px;">Contents</div>
+  <ol>
+    <li>Why exact SHA256 caching fails for user prompts</li>
+    <li>How production systems actually cache — three layers</li>
+    <li>Provider-side prefix caching: Anthropic &amp; OpenAI</li>
+    <li>Gateway-level semantic caching: GPTCache &amp; production patterns</li>
+    <li>Critical bug in current implementation</li>
+    <li>Prompt minification: research landscape</li>
+    <li>LLMLingua family (Microsoft) — production compression</li>
+    <li>Lightweight signals: zlib ratio &amp; stop-word ratio</li>
+    <li>Economic analysis: when does rewriting pay off?</li>
+    <li>Proposed solution for this gateway</li>
+    <li>Decision required</li>
+  </ol>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>1. Why Exact SHA256 Caching Fails for User Prompts</h2>
+
+<p>SHA256 hashing is a byte-for-byte comparison. Any character-level difference produces a completely different hash. For user-generated natural language, this means:</p>
+
+<pre>
+Prompt variants — all meaning "what is 2 plus 2":
+
+  "What is 2+2?"              → hash: a3f7c9d1...  MISS
+  "what is 2+2?"              → hash: b82e1d4f...  MISS  (capitalization)
+  "What is 2+2"               → hash: 9c4f2a77...  MISS  (punctuation)
+  "2+2"                       → hash: 7d1e8b23...  MISS  (shortened)
+  "What does 2+2 equal?"      → hash: 4a9c3f61...  MISS  (rephrasing)
+  "Calculate 2 plus 2"        → hash: e1b82c09...  MISS  (synonym)
+
+Only scenario that hits: exact same bytes, same model, same tools.
+</pre>
+
+<div class="callout">
+  <div class="callout-title">What exact cache is actually useful for</div>
+  <ul>
+    <li><strong>Retry storms</strong> — same client sending the same request twice within seconds (network timeout retry, double-submit)</li>
+    <li><strong>Programmatic API calls</strong> — templated code that always sends the same exact string</li>
+    <li><strong>Batch deduplication</strong> — same prompt appears multiple times in a batch job</li>
+  </ul>
+  <p style="margin-bottom:0;">Hit rate on typical conversational traffic: <strong>under 2%</strong>. Exact cache is a fast-path optimization for edge cases, not the main cache.</p>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>2. How Production Systems Actually Cache — Three Layers</h2>
+
+<p>Production LLM infrastructure operates three distinct caching layers, each solving a different problem:</p>
+
+<pre>
+Layer 1 — Provider Prefix Cache (inside Anthropic/OpenAI infrastructure)
+  What it caches: static system prompt + tools prefix
+  Mechanism:      exact token-sequence match on the BEGINNING of the prompt
+  Hit discount:   0.025x–0.1x base input price (Anthropic), ~50–80% (OpenAI)
+  Scope:          per-account, not per-user; shared across all your requests
+  Your control:   place cache_control breakpoint at the last static block
+
+Layer 2 — Gateway Semantic Cache (your infrastructure: Redis + pgvector)
+  What it caches: LLM response keyed by embedding of last user message
+  Mechanism:      vector similarity search, cosine ≥ threshold
+  Hit savings:    100% — no LLM call at all
+  Scope:          configurable: global, per-model, per-namespace
+
+Layer 3 — Exact Hash Cache (your infrastructure: Redis)
+  What it caches: LLM response keyed by SHA256 of full request
+  Mechanism:      byte-exact match
+  Hit savings:    100% — no LLM call, no vector search
+  Scope:          per-model, per-user, or global
+  Hit rate:       < 2% on conversational traffic
+</pre>
+
+<p>These layers are complementary, not alternatives. Provider prefix cache reduces cost even on cache misses. Gateway semantic cache eliminates LLM calls for similar queries. Exact hash cache eliminates even the vector search overhead for identical retries.</p>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>3. Provider-Side Prefix Caching: Anthropic &amp; OpenAI</h2>
+
+<h3>Anthropic Prompt Caching</h3>
+
+<table>
+  <tr><th>Model</th><th>Min tokens to activate</th><th>Write cost</th><th>Hit cost</th><th>TTL</th></tr>
+  <tr><td>Claude Fable 5.x, Opus 5.x, Sonnet 5.5+, Haiku 5.5</td><td>512 tokens</td><td>1.25×</td><td>0.025×–0.05×</td><td>5 min (default)</td></tr>
+  <tr><td>Claude Sonnet 4.6 (current)</td><td>1,024 tokens</td><td>1.25×</td><td>0.1×</td><td>5 min (default)</td></tr>
+  <tr><td>Claude Haiku 4.5, Opus 4.5</td><td>4,096 tokens</td><td>1.25×</td><td>0.1×</td><td>5 min (default)</td></tr>
+  <tr><td>Any model (1-hour TTL)</td><td>same as above</td><td>2.0×</td><td>0.1×</td><td>1 hour</td></tr>
+</table>
+
+<p><strong>How it works:</strong> You place a <code>cache_control: {type: "ephemeral"}</code> marker on the last content block you want cached. Everything up to that marker is treated as the cacheable prefix. Anthropic stores the KV (key-value attention) state for those tokens. On subsequent requests with the same prefix, those tokens are not recomputed — they're read from the KV cache.</p>
+
+<pre>
+Request structure for maximum cache benefit:
+
+  tools: [ ... all tool definitions ... ]  ← rarely changes, cache here
+    cache_control: {type: "ephemeral"}
+
+  system: [ { text: "You are a helpful assistant with access to..."
+              + large static context (RAG docs, persona, instructions)
+              cache_control: {type: "ephemeral"} } ]  ← cache here
+
+  messages: [
+    { role: "user",    content: "..." },   ← new each request
+    { role: "assistant", content: "..." }, ← new each request
+    { role: "user",    content: "current question" }  ← not cached
+  ]
+</pre>
+
+<p><strong>Key rule:</strong> The breakpoint must be on the last block that is IDENTICAL across requests. If you put a timestamp or per-user identifier inside the cached block, you get a cache write on every request and never a hit — costs 1.25× with zero benefit.</p>
+
+<p><strong>Up to 4 breakpoints per request.</strong> Cache hierarchy: tools → system → messages. Changing a block at any level invalidates that level and all levels below it.</p>
+
+<p><strong>Tracking in response:</strong></p>
+<pre>
+usage: {
+  cache_creation_input_tokens: 4210,  ← tokens written to cache (cost 1.25×)
+  cache_read_input_tokens: 4210,      ← tokens read from cache (cost 0.1×)
+  input_tokens: 142                   ← tokens after last breakpoint (cost 1×)
+}
+</pre>
+
+<h3>OpenAI Prompt Caching</h3>
+
+<table>
+  <tr><th>Parameter</th><th>Value</th></tr>
+  <tr><td>Minimum prefix</td><td>1,024 tokens</td></tr>
+  <tr><td>Activation</td><td>Fully automatic — no request changes needed</td></tr>
+  <tr><td>What gets cached</td><td>System message, tools, conversation prefix, images</td></tr>
+  <tr><td>TTL</td><td>Recency-based eviction — no explicit TTL, unused prompts removed automatically</td></tr>
+  <tr><td>Latency improvement</td><td>Up to 80% reduction</td></tr>
+  <tr><td>Invalidation</td><td>Changing prefix order, altering tool definitions, irregular usage gaps</td></tr>
+</table>
+
+<p>OpenAI's caching is entirely automatic. You do not mark breakpoints. The tradeoff: less control, but zero implementation cost. Anthropic's explicit breakpoints give you more control over what gets cached and for how long.</p>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>4. Gateway-Level Semantic Caching: GPTCache &amp; Production Patterns</h2>
+
+<h3>GPTCache Architecture (open source reference implementation)</h3>
+
+<pre>
+Incoming request
+      │
+      ▼
+Pre-processor
+  Extracts: messages[-1].content (LAST USER MESSAGE ONLY)
+  Optional: last_content_without_template
+            → strips template boilerplate, embeds only the variable part
+            e.g. "Explain {topic}" → embed only the topic value
+      │
+      ▼
+Embedding
+  Options: ONNX paraphrase-albert, OpenAI embeddings,
+           SentenceTransformers, fastText, Cohere
+  Output: vector of fixed dimension (e.g. 384d, 1536d)
+      │
+      ▼
+Vector Store (similarity search)
+  Backends: FAISS, Milvus, Qdrant, Redis, pgvector, Chroma
+  Returns: top-k similar vectors above similarity threshold
+      │
+      ├── HIT (above threshold) → return stored response
+      │
+      └── MISS → call LLM → store (embedding, response) → return
+</pre>
+
+<p><strong>Similarity evaluation:</strong> GPTCache uses a <code>temperature</code> parameter on a 0–2 scale, where higher values increase the probability of cache bypass. For cosine similarity: production configs typically map to cosine ≥ 0.90–0.95.</p>
+
+<p><strong>Storage backends:</strong> SQLite (dev), PostgreSQL (production), Redis (high-throughput). The vector store and response store can be different backends.</p>
+
+<p><strong>Eviction:</strong> Count-based with LRU, FIFO, LFU, Round-Robin policies. GPTCache's own docs note this "can result in inaccurate resource evaluation and may cause OOM errors" — a known weakness. TTL-based eviction is more reliable for production.</p>
+
+<h3>Critical Design Decision: Last Message Only vs Full Conversation</h3>
+
+<div class="callout">
+  <div class="callout-title">Why full conversation embedding kills hit rate</div>
+  <pre style="margin:0;border:none;border-left:none;background:none;padding:0;">
+Session A: [system_prompt, user1="hello", assistant1="hi", user2="what is 2+2?"]
+  → embedding of full array → vector V_A
+
+Session B: [user1="what is 2+2?"]
+  → embedding of full array → vector V_B
+
+cosine(V_A, V_B) ≈ 0.31   ← MISS (completely different context vectors)
+
+Same question, different session context = zero cache benefit.
+
+Correct: embed only messages[-1].content
+  Session A: embed("what is 2+2?") → V_A
+  Session B: embed("what is 2+2?") → V_B
+  cosine(V_A, V_B) ≈ 0.99   ← HIT</pre>
+</div>
+
+<h3>Similarity Threshold: Where Correctness Degrades</h3>
+
+<table>
+  <tr><th>Cosine threshold</th><th>What it catches</th><th>Risk</th></tr>
+  <tr><td>≥ 0.98</td><td>Near-identical phrasing only</td><td>Very low — almost never serves wrong answer</td></tr>
+  <tr><td>≥ 0.95 (current)</td><td>Paraphrases, minor rewording</td><td>Low — occasional miss on ambiguous queries</td></tr>
+  <tr><td>≥ 0.90</td><td>Same intent, different words</td><td>Medium — "bank interest rates" vs "river bank" may collide at high dims</td></tr>
+  <tr><td>≥ 0.85</td><td>Topically similar questions</td><td>High — different questions may return wrong cached answer</td></tr>
+  <tr><td>≥ 0.80</td><td>Same broad domain</td><td>Very high — correctness degrades significantly</td></tr>
+</table>
+
+<p><strong>Production recommendation:</strong> 0.90–0.92 for general Q&amp;A. Keep 0.95+ for financial, medical, or legal domains where a wrong cached answer is a liability. Our current 0.95 is safe but conservative — dropping to 0.92 would approximately double hit rate.</p>
+
+<h3>Namespacing Strategy</h3>
+<p>Production systems namespace cache keys to prevent cross-contamination:</p>
+<pre>
+llmgw:sem:{model_id}:{hash_prefix}       ← per model (what we do)
+llmgw:sem:{tenant_id}:{model_id}:...     ← per tenant (SaaS use case)
+llmgw:sem:{use_case}:{model_id}:...      ← per use-case (customer support vs code gen)
+</pre>
+<p>Namespacing by use-case is valuable when the same question means different things in different contexts. "What is the balance?" in a banking chatbot vs a chemistry chatbot should not share cache entries.</p>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>5. Critical Bug in Current Implementation</h2>
+
+<div class="gap">
+  <p><strong>File:</strong> <code>app/cache/semantic.py</code></p>
+  <p><strong>Bug:</strong> The semantic cache embeds the full <code>messages</code> array, not the last user message.</p>
+  <p><strong>Impact:</strong> Two users asking the same question in different sessions will always get a cache miss because their conversation histories differ, making the full-array embeddings completely different vectors.</p>
+  <p><strong>Fix:</strong> Extract <code>messages[-1].content</code> (last user message) for embedding. Optionally strip the last assistant message too if the conversation ends with an assistant turn.</p>
+</div>
+
+<pre>
+Current (broken):
+  text = " ".join(m.content for m in messages if isinstance(m.content, str))
+  embedding = embed(text)   ← includes all history → low hit rate
+
+Fixed:
+  last_user = next(m for m in reversed(messages) if m.role == "user")
+  embedding = embed(last_user.content)   ← only the query → high hit rate
+</pre>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>6. Prompt Minification: Research Landscape</h2>
+
+<p>Prompt minification is the process of reducing token count before sending to an LLM while preserving the response quality. The research field is active but nascent — most production use cases compress RAG context (retrieved documents), not raw user messages.</p>
+
+<table>
+  <tr><th>Method</th><th>Target</th><th>Compression</th><th>Latency overhead</th><th>Production ready?</th></tr>
+  <tr><td>LLMLingua v1</td><td>Long prompts, RAG</td><td>Up to 20×</td><td>High (GPT-2 inference)</td><td>Yes, with caveats</td></tr>
+  <tr><td>LLMLingua-2</td><td>Long prompts, meeting notes</td><td>2×–5×</td><td>Medium (3–6× faster than v1)</td><td>Yes (ACL 2024)</td></tr>
+  <tr><td>LongLLMLingua</td><td>Long-context (10k+ tokens)</td><td>2×–6×</td><td>Medium</td><td>Yes</td></tr>
+  <tr><td>Regex filler removal</td><td>Short user messages</td><td>10–40%</td><td>~0ms</td><td>Yes, simple</td></tr>
+  <tr><td>Stop-word ratio gate</td><td>Trigger decision only</td><td>Signal only</td><td>~1ms</td><td>Yes, as gate</td></tr>
+  <tr><td>zlib ratio gate</td><td>Trigger decision only</td><td>Signal only</td><td>~0.5ms</td><td>Theoretical signal</td></tr>
+  <tr><td>Haiku rewrite</td><td>Medium verbosity prompts</td><td>30–60%</td><td>200–500ms</td><td>Conditional (see economics)</td></tr>
+</table>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>7. LLMLingua Family — Production Compression</h2>
+
+<h3>LLMLingua v1 (Microsoft, 2023)</h3>
+<p>Algorithm: coarse-to-fine prompt compression with three stages:</p>
+<ol>
+  <li><strong>Budget controller:</strong> determines per-component token budgets based on semantic importance. Preserves instructions and question; aggressively compresses context/background.</li>
+  <li><strong>Token-level iterative compression:</strong> uses a small proxy LLM (GPT-2 small) to score each token by conditional probability. Tokens the model predicts with high confidence (high probability = low information) are removed first.</li>
+  <li><strong>Distribution alignment:</strong> instruction tuning to minimize degradation when compressed prompt is fed to a different (larger) model than the one used to score tokens.</li>
+</ol>
+<p><strong>Compression up to 20× with "little performance loss".</strong> Benchmarked on GSM8K (math), BBH (reasoning), ShareGPT (conversation), Arxiv-March23 (academic).</p>
+<p><strong>Weakness:</strong> causal (unidirectional) context when scoring tokens — a word's importance is judged without seeing what comes after it.</p>
+
+<h3>LLMLingua-2 (Microsoft, ACL 2024)</h3>
+<p>Reframes compression as a binary token classification problem:</p>
+<ul>
+  <li>Model: XLM-RoBERTa-large or mBERT (bidirectional encoder — fixes v1's weakness)</li>
+  <li>Training: data distillation from GPT-4 — GPT-4 labels which tokens are essential, fine-tunes the small encoder to predict those labels</li>
+  <li>Inference: each token gets a "keep/drop" score; top-k% kept</li>
+</ul>
+<p><strong>Results:</strong> 2×–5× compression, 3–6× faster inference than LLMLingua v1, 1.6–2.9× end-to-end latency improvement. Benchmarked on MeetingBank, LongBench, ZeroScrolls, GSM8K, BBH. Generalizes across LLMs (not just GPT-4).</p>
+
+<h3>LongLLMLingua (for 10k+ token contexts)</h3>
+<p>Extends the approach for long-context retrieval settings. Key addition: question-aware compression — it knows what question is being asked and preserves tokens most relevant to answering it. <strong>94% cost reduction</strong> on LooGLE benchmark. Counterintuitively, compressed prompts sometimes outperform full prompts because less noise = better retrieval signal.</p>
+
+<div class="callout">
+  <div class="callout-title">Important scope caveat</div>
+  <p style="margin-bottom:0;">All LLMLingua variants are designed for <strong>long prompts with retrievable context</strong> (RAG, meeting notes, long documents injected into prompts). For short conversational user messages (under 200 tokens), LLMLingua is overkill — the proxy model inference takes longer than the token savings are worth.</p>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>8. Lightweight Signals: zlib Ratio &amp; Stop-Word Ratio</h2>
+
+<h3>zlib Compression Ratio</h3>
+<p>The idea: compressible text = redundant/repetitive text = filler. High-information text resists compression.</p>
+
+<pre>
+import zlib
+
+def zlib_ratio(text: str) -> float:
+    encoded = text.encode("utf-8")
+    compressed = zlib.compress(encoded, level=6)
+    return len(compressed) / len(encoded)
+
+# Example outputs:
+zlib_ratio("Hey I was just wondering if maybe you could possibly help me
+            understand what 2+2 is? Thanks so much!")
+# → 0.58  (highly compressible — lots of filler)
+
+zlib_ratio("Define the integral of x^2 from 0 to pi using Riemann sums.")
+# → 0.84  (barely compressible — dense content)
+
+zlib_ratio("Write a Python function that sorts a list of dicts by a key.")
+# → 0.79  (technical, low redundancy)
+</pre>
+
+<p><strong>Verdict:</strong> Useful as a cheap gate (0.5ms) to decide whether further analysis is warranted. Not reliable as a standalone filler detector for short strings — zlib needs ≥ 50 characters to produce meaningful ratios. <strong>Not widely deployed in production LLM systems</strong> as of research findings — it's an academic proxy used in text quality papers, not a standard production metric. Treat as a heuristic, not a truth signal.</p>
+
+<h3>Stop-Word Ratio</h3>
+<p>Content words (nouns, verbs, adjectives) carry meaning. Function words (the, is, could, maybe, would, please) are structural. A high ratio of function words signals low information density.</p>
+
+<pre>
+# Using NLTK stopwords
+from nltk.corpus import stopwords
+STOPS = set(stopwords.words("english"))
+
+def content_ratio(text: str) -> float:
+    words = text.lower().split()
+    if not words:
+        return 1.0
+    content = [w for w in words if w not in STOPS]
+    return len(content) / len(words)
+
+# Example outputs:
+content_ratio("Hey I was just wondering if maybe you could help")
+# → 0.22  (22% content words — very filler-heavy)
+
+content_ratio("Sort list dicts Python by key descending")
+# → 1.00  (all content words — already terse)
+
+content_ratio("Could you please explain what async means in Python?")
+# → 0.50  (borderline)
+</pre>
+
+<p><strong>Threshold from NLP literature:</strong> content ratio below 0.40 is a reliable signal for high filler density. Above 0.60, the prompt is already reasonably dense. The 0.40–0.60 range is ambiguous — look at absolute token count to decide.</p>
+
+<p><strong>Limitation:</strong> Stop-word ratio is a word-level signal. It doesn't detect semantic redundancy ("As I mentioned earlier, I'm asking about...") or over-explaining ("I'm not sure if this makes sense but what I'm trying to ask is...").</p>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>9. Economic Analysis: When Does Rewriting Pay Off?</h2>
+
+<p>Running a rewrite via Haiku has a fixed cost. The question is whether the token savings on the downstream model exceed that cost.</p>
+
+<pre>
+Haiku 4.5 pricing: $0.80/M input, $4.00/M output
+
+Cost to rewrite a prompt:
+  Input to Haiku:  original prompt tokens (e.g. 200 tokens)
+  Output from Haiku: compressed prompt tokens (e.g. 80 tokens)
+
+  rewrite_cost = (200 × $0.80/M) + (80 × $4.00/M)
+               = $0.00016 + $0.00032
+               = $0.00048 per rewrite
+
+Token savings on downstream model:
+  Tokens saved = 200 - 80 = 120 tokens
+
+  If routing to SMALL tier (Haiku 4.5 at $0.80/M input):
+    savings = 120 × $0.80/M = $0.000096
+    net = $0.000096 - $0.00048 = -$0.000384  ← LOSS
+
+  If routing to MEDIUM tier (Sonnet 4.5 at $3.00/M input):
+    savings = 120 × $3.00/M = $0.00036
+    net = $0.00036 - $0.00048 = -$0.000120   ← STILL A LOSS
+
+  If routing to LARGE tier (Opus 4.5 at $15.00/M input):
+    savings = 120 × $15.00/M = $0.0018
+    net = $0.0018 - $0.00048 = +$0.00132     ← PROFIT (3.75× ROI)
+</pre>
+
+<div class="callout">
+  <div class="callout-title">Conclusion on economics</div>
+  <table style="margin:0;">
+    <tr><th>Destination tier</th><th>Prompt size for break-even</th><th>Verdict</th></tr>
+    <tr><td>Small ($0.80/M)</td><td>~750 tokens</td><td>Almost never worth it</td></tr>
+    <tr><td>Medium ($3.00/M)</td><td>~200 tokens</td><td>Worth it for large prompts</td></tr>
+    <tr><td>Large ($15.00/M)</td><td>~40 tokens</td><td>Almost always worth it</td></tr>
+  </table>
+</div>
+
+<p><strong>Practical rule:</strong> Only rewrite prompts heading to MEDIUM or LARGE tier, and only when the prompt is > 150 tokens and content ratio is low. Never rewrite short prompts or prompts heading to SMALL tier — you will consistently lose money.</p>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>10. Proposed Solution for This Gateway</h2>
+
+<h3>Fix 1: Semantic Cache — embed last user message only</h3>
+
+<div class="proposed">
+  <div class="proposed-title">Change to app/cache/semantic.py</div>
+  <pre style="margin:0;border:none;padding:0;background:none;">
+def _extract_query(messages: list) -> str:
+    """
+    Extract the last user message for embedding.
+    Embeds only the query intent, not full conversation history.
+    This is the GPTCache approach and dramatically improves hit rate.
+    """
+    for m in reversed(messages):
+        role = m.role if hasattr(m, "role") else m.get("role")
+        content = m.content if hasattr(m, "content") else m.get("content")
+        if role == "user" and isinstance(content, str):
+            return content.strip()
+    return ""</pre>
+</div>
+
+<h3>Fix 2: Semantic Cache threshold — 0.95 → 0.92</h3>
+<p>Change <code>semantic_cache_threshold</code> in <code>config.py</code> from 0.95 to 0.92. This catches "what is 2+2" vs "what's 2+2" (cosine ~0.93) while still rejecting genuinely different questions. Keep 0.95 configurable for sensitive domains.</p>
+
+<h3>Fix 3: Exact cache normalization before hashing</h3>
+
+<div class="proposed">
+  <div class="proposed-title">Change to app/cache/exact.py</div>
+  <pre style="margin:0;border:none;padding:0;background:none;">
+import re
+
+def _normalize(text: str) -> str:
+    """Normalize before hashing: catches case/punctuation variants."""
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s]", "", text)   # remove punctuation
+    text = re.sub(r"\s+", " ", text)       # collapse whitespace
+    return text
+
+# Apply to last user message content only before building hash
+# "What is 2+2?" and "what is 2+2" → "what is 22" → same hash</pre>
+</div>
+
+<h3>Fix 4: Prompt Minifier — app/optimizer/minifier.py</h3>
+
+<div class="proposed">
+  <div class="proposed-title">New module: app/optimizer/minifier.py</div>
+  <pre style="margin:0;border:none;padding:0;background:none;">
+Trigger decision (runs in &lt; 1ms):
+
+  if token_count &lt; 50:
+      → SKIP (overhead not worth it)
+
+  if token_count in 50–200 and content_ratio &lt; 0.40:
+      → REGEX strip only (filler removal, 0ms, no LLM)
+
+  if token_count &gt; 200 and tier in [MEDIUM, LARGE] and content_ratio &lt; 0.42:
+      → HAIKU REWRITE (200–400ms, only when economics justify it)
+
+  if content_ratio &gt;= 0.60:
+      → SKIP (already dense, don't touch)
+
+Pass 1 — Regex filler strip (always free):
+  Remove: "hey", "hi there", "so i was wondering", "could you maybe",
+          "i would really appreciate if", "please help me understand",
+          "as i mentioned", "just to clarify", "i hope this makes sense",
+          trailing "thanks", "thank you", "please and thank you"
+
+Pass 2 — Haiku rewrite (only when triggered by economics):
+  System: "Rewrite the user message to be concise and direct.
+           Keep all technical specifics and constraints.
+           Remove filler phrases and social padding.
+           Return ONLY the rewritten message."
+  Input: original user message
+  Output: compressed version</pre>
+</div>
+
+<h3>How zlib ratio fits in</h3>
+<p>zlib ratio is used as a secondary confirmation, not a primary gate:</p>
+<pre>
+# Only run zlib on prompts that are ≥ 80 characters (too short = unreliable ratio)
+if len(text) >= 80:
+    ratio = len(zlib.compress(text.encode())) / len(text.encode())
+    if ratio < 0.62:
+        confidence += 1   # additional signal for filler
+# Decision is based on content_ratio primarily; zlib adds confidence</pre>
+
+<h3>Provider Prefix Caching — set cache_control on system prompt</h3>
+<p>Currently the gateway sends requests to Anthropic without any <code>cache_control</code> markers. Even without user-visible changes, adding <code>"cache_control": {"type": "ephemeral"}</code> to the system prompt block would activate Anthropic's prefix cache for any requests where the system prompt is ≥ 1024 tokens (Sonnet 4.6). Cache hits cost 0.1× — a 10× discount on those tokens.</p>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>11. Decision Required</h2>
+
+<p>Four independent changes, each can be implemented separately:</p>
+
+<table>
+  <tr><th>#</th><th>Change</th><th>Impact</th><th>Risk</th><th>Effort</th></tr>
+  <tr>
+    <td>1</td>
+    <td>Semantic cache: embed last user message only</td>
+    <td>High — hits prompts across different sessions</td>
+    <td>None — strictly better</td>
+    <td>5 lines</td>
+  </tr>
+  <tr>
+    <td>2</td>
+    <td>Semantic cache threshold: 0.95 → 0.92</td>
+    <td>Medium — catches rephrasing ("2+2" vs "what's 2+2")</td>
+    <td>Low — may rarely serve slightly off answer</td>
+    <td>1 line</td>
+  </tr>
+  <tr>
+    <td>3</td>
+    <td>Exact cache: normalize before hashing</td>
+    <td>Low — catches capitalization/punctuation variants</td>
+    <td>None</td>
+    <td>10 lines</td>
+  </tr>
+  <tr>
+    <td>4</td>
+    <td>Prompt minifier with content_ratio gate</td>
+    <td>Medium — 15–40% token reduction on verbose prompts</td>
+    <td>Low — only triggers on clearly filler-heavy prompts</td>
+    <td>1–2 days</td>
+  </tr>
+  <tr>
+    <td>5</td>
+    <td>Anthropic cache_control on system prompt</td>
+    <td>High for large system prompts — 10× cost on those tokens</td>
+    <td>None</td>
+    <td>Few lines in router.py</td>
+  </tr>
+</table>
+
+<p><strong>Recommendation:</strong> Fix 1 + 2 + 3 are essentially free and strictly improve the system. Fix 5 is high-value with zero risk. Fix 4 (minifier) is the only one requiring real design work and should only be built if the gateway traffic profile has significant conversational (verbose, short) queries rather than technical API calls.</p>
+
+<hr>
+<div class="footnote">
+  Sources: Anthropic prompt caching docs (platform.claude.com), OpenAI prompt caching cookbook (developers.openai.com),
+  GPTCache GitHub (zilliztech/GPTCache), LLMLingua-2 paper arXiv:2403.12968 (ACL 2024),
+  LLMLingua v1 arXiv:2310.05736, LongLLMLingua results.
+  Pricing figures current as of December 2026 — verify before production decisions.
+</div>
+
+</body>
+</html>
