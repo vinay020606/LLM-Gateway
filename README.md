@@ -179,20 +179,114 @@ pytest tests/ -v
 
 ---
 
+## Streaming (SSE)
+
+The gateway supports `"stream": true` with full OpenAI-compatible Server-Sent Events.
+
+### How it works
+
+```
+Client  POST /v1/chat/completions  { "stream": true }
+   │
+   ▼
+main.py detects stream=true → returns StreamingResponse (text/event-stream)
+   │
+   ▼
+proxy.handle_stream()
+   ├─ Stage 1–3 same as sync: classify → rules → token optimization
+   └─ Stage 4: route_stream() async generator
+            │
+            ├─ Cache hit (L1 or L2)
+            │     └─ yields stored response as single data chunk + [DONE]
+            │        No LLM call. Sub-millisecond.
+            │
+            └─ Cache miss
+                  │
+                  ├─ Picks cheapest provider (same tier selection as sync)
+                  ├─ LiteLLM opens persistent HTTP connection to provider
+                  │
+                  │  Provider sends SSE chunks as tokens are generated:
+                  │    data: {"choices":[{"delta":{"content":"Hello"}}]}
+                  │    data: {"choices":[{"delta":{"content":" world"}}]}
+                  │    data: {"choices":[{"delta":{},"finish_reason":"stop"}],
+                  │           "usage":{"prompt_tokens":12,"completion_tokens":8}}
+                  │    data: [DONE]
+                  │
+                  ├─ Each chunk forwarded to client immediately (low TTFT)
+                  ├─ Content delta accumulated in memory
+                  │
+                  └─ On [DONE]:
+                        ├─ Reconstruct full response for caching
+                        ├─ Write L1 + L2 cache (asyncio background task)
+                        ├─ Extract usage → calculate cost + savings
+                        ├─ Update Prometheus metrics
+                        └─ Write trace to PostgreSQL (background task)
+```
+
+### Key design decisions
+
+**Client never waits for bookkeeping.**
+Cache writes, cost calculation, and trace persistence all run as `asyncio.create_task()` after the final `[DONE]` chunk. The HTTP response closes before any of them complete.
+
+**Classify before compression, stream after.**
+The 8-feature classifier still runs on original tokens before the stream starts — this is identical to the sync path. Compression happens before the LiteLLM call; the client sees compressed-token latency, not original-token latency.
+
+**Cache hit returns immediately as a single chunk.**
+When L1 (Redis exact) or L2 (pgvector semantic) has a hit, the stored response is yielded as one `data: {...}\n\n` followed by `data: [DONE]\n\n`. The client's SSE parser handles this identically to a real stream. No LLM call is made.
+
+**Reconstructed response is cacheable.**
+During streaming, content deltas are accumulated into a list. On `[DONE]`, a standard non-streaming response object is reconstructed and stored in both caches. Future requests — whether streaming or sync — will hit this cache entry.
+
+**Provider fallback still works.**
+If a provider fails before the first chunk, the generator catches the exception and tries the next candidate. If it fails mid-stream (after chunks were already sent), the error SSE event is forwarded and the connection closes — partial responses are not retried.
+
+### SSE error format
+
+```
+data: {"error":{"message":"All stream providers failed","type":"gateway_error"}}
+data: [DONE]
+```
+
+### Example
+
+```bash
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-User-Id: user_123" \
+  -d '{
+    "model": "auto",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Explain async generators in Python"}]
+  }'
+```
+
+```
+data: {"id":"chatcmpl-abc","choices":[{"delta":{"role":"assistant","content":""},...}]}
+data: {"id":"chatcmpl-abc","choices":[{"delta":{"content":"Async"},...}]}
+data: {"id":"chatcmpl-abc","choices":[{"delta":{"content":" generators"},...}]}
+...
+data: {"id":"chatcmpl-abc","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{...}}
+data: [DONE]
+```
+
+---
+
 ## Known Limitations
 
 - Local model (Ollama/Method 2) not yet implemented — requires GPU instance
 - Sliding window summarization adds 200–400ms on first compression (async in progress)
 - Semantic cache similarity threshold (0.95) is conservative — tune per use case
-- Provider health circuit breakers are Redis-based; cold Redis = all providers assumed healthy
+- Provider health circuit breakers not yet implemented — cold provider = tried and failed
+- Mid-stream provider failure cannot fall back (chunks already sent); only pre-first-chunk failures retry
 
 ---
 
 ## Roadmap
 
+- [x] SSE streaming with post-stream cache write + cost tracking
 - [ ] Ollama local model routing (Method 2)
 - [ ] Per-user spend dashboard
-- [ ] GitHub Actions CI
+- [ ] Circuit breaker — exclude provider after 3 failures in 60s
 - [ ] LLM-as-judge quality evaluation (2% shadow routing)
 - [ ] System prompt versioning + A/B testing
 - [ ] Prompt injection detection classifier

@@ -6,14 +6,14 @@ import os
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Header
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from starlette.responses import Response
 import structlog
 
 from app.config import get_settings
 from app.models import ChatCompletionRequest
-from app.proxy import handle
+from app.proxy import handle, handle_stream
 from app.rules.engine import load_rules
 from app.db import close_engine
 
@@ -65,6 +65,20 @@ async def chat_completions(
         body.tag = x_tag
     if x_latency_critical and x_latency_critical.lower() == "true":
         body.latency_critical = True
+
+    # Streaming path: returns SSE chunks as they arrive from the LLM.
+    # Cache hits are served as a single chunk + [DONE] (no LLM call).
+    # All bookkeeping (cost, trace, cache write) runs in background after [DONE].
+    if body.stream:
+        return StreamingResponse(
+            handle_stream(body),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",   # disables nginx proxy buffering
+                "Connection": "keep-alive",
+            },
+        )
 
     try:
         response = await handle(body)
