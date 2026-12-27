@@ -32,8 +32,8 @@ async def run(request: ChatCompletionRequest, original_tokens: int, tier=None) -
     if removed > 0:
         techniques.append("semantic_dedup")
 
-    # Step 2: sliding window + summarization (for long sessions)
-    messages, sw_techniques = await sliding_window.apply(messages)
+    # Step 2: sliding window + background summarization (zero latency on cache miss)
+    messages, sw_techniques = await sliding_window.apply(messages, session_id=request.session_id)
     techniques.extend(sw_techniques)
 
     # Step 3: prompt minification (filler strip + optional Haiku rewrite)
