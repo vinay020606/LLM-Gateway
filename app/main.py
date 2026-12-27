@@ -5,8 +5,8 @@ Zero app changes required: just swap the base URL.
 import os
 import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, Header
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, Header, Query
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from starlette.responses import Response
 import structlog
@@ -115,6 +115,24 @@ async def user_budget(user_id: str):
     if not data:
         raise HTTPException(status_code=404, detail="User not found or no spend recorded")
     return data
+
+
+@app.get("/admin")
+async def admin_ui():
+    from app.admin.ui import ADMIN_HTML
+    return HTMLResponse(content=ADMIN_HTML)
+
+
+@app.get("/admin/spend")
+async def spend_dashboard(
+    period: str = Query("24h", description="1h | 24h | 7d | 30d"),
+    by: str = Query("user", description="user | model | provider | tier | tag"),
+):
+    from app.admin.spend import get_spend
+    try:
+        return await get_spend(period=period, by=by)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/admin/circuit-breakers")
