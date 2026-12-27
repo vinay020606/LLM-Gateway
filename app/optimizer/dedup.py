@@ -4,17 +4,20 @@ Embeds each message, removes pairs with cosine similarity > threshold.
 Keeps the most recent of duplicate pairs.
 Typical reduction: 15-25%.
 """
-import numpy as np
-from typing import Optional
-from fastembed import TextEmbedding
+from typing import Optional, TYPE_CHECKING
 from app.config import get_settings
 
-_embedder: Optional[TextEmbedding] = None
+if TYPE_CHECKING:
+    import numpy as np
+    from fastembed import TextEmbedding
+
+_embedder = None
 
 
-def _get_embedder() -> TextEmbedding:
+def _get_embedder():
     global _embedder
     if _embedder is None:
+        from fastembed import TextEmbedding  # lazy import — not needed at module load time
         _embedder = TextEmbedding("BAAI/bge-small-en-v1.5")
     return _embedder
 
@@ -41,6 +44,7 @@ def deduplicate(messages: list, threshold: float | None = None) -> tuple[list, i
     if len(messages) <= 2:
         return messages, 0
 
+    import numpy as np  # lazy import
     embedder = _get_embedder()
     texts = [_message_text(m) for m in messages]
 

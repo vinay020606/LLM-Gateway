@@ -141,6 +141,26 @@ async def circuit_breaker_status():
     return await get_status()
 
 
+@app.get("/admin/session/{session_id}/summary")
+async def get_session_summary(session_id: str):
+    """Inspect the cached summary for a session."""
+    from app.optimizer.sliding_window import _load_state
+    state = await _load_state(session_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="No summary cached for this session")
+    return state
+
+
+@app.delete("/admin/session/{session_id}/summary")
+async def invalidate_session_summary(session_id: str):
+    """Force re-summarization on next request for this session."""
+    import redis.asyncio as aioredis
+    from app.config import get_settings
+    client = aioredis.from_url(get_settings().redis_url, decode_responses=True)
+    deleted = await client.delete(f"llmgw:summary:{session_id}")
+    return {"deleted": bool(deleted), "session_id": session_id}
+
+
 @app.get("/admin/providers")
 async def list_providers():
     from app.providers.registry import _DEFAULT_PROVIDERS

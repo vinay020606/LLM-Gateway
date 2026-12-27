@@ -1,25 +1,37 @@
 """
-Sliding window with background summarization and Redis cache.
+Sliding window with incremental background summarization.
 
-Problem with original implementation: Haiku summarization ran inline,
-adding 200-400ms to every request that triggered the sliding window.
+Design:
+  Redis stores per-session JSON:
+    {
+      "summary": "...",
+      "summarized_through": 12,  <- last non-system turn index (0-based) covered
+      "created_at": 1700000000
+    }
 
-Fixed approach:
-  1. Check Redis for a pre-computed summary for this session_id
-     HIT  → inject cached summary, serve fast (< 1ms overhead)
-     MISS → serve request with original tokens (no latency penalty)
-           fire asyncio.create_task() to summarize in background
-           next request for same session → hits Redis cache
+  On every request:
+    1. Split messages into system / non_system turns
+    2. If session has fewer turns than trigger → pass through, nothing to do
+    3. Load session state from Redis
+    4. If state exists:
+         - Inject summary + all turns AFTER summarized_through (no turns dropped)
+         - If turns after summary > re_trigger → fire incremental re-summarization
+    5. If no state:
+         - Serve uncompressed (zero latency)
+         - Fire background task to summarize turns 0..cutoff
+         - Next request hits the cache
 
-This means the FIRST request that triggers compression is uncompressed.
-Every subsequent request in the same session gets the cached summary.
-Cost: one un-optimized request per session. Benefit: zero latency impact.
+  Incremental re-summarization:
+    new_summary = summarize(old_summary + turns[summarized_through+1 .. new_cutoff])
+    This chains summaries so the full history is never lost.
 
-Redis key: llmgw:summary:{session_id}  TTL: 1 hour
+Redis key : llmgw:summary:{session_id}  TTL: 1 hour
+Re-trigger: when turns after the summary exceed RE_SUMMARIZE_TRIGGER
 """
 import re
-import asyncio
 import json
+import asyncio
+import time
 import redis.asyncio as aioredis
 from typing import Optional
 from app.config import get_settings
@@ -28,8 +40,8 @@ import structlog
 
 logger = structlog.get_logger()
 
-_SUMMARY_PREFIX = "llmgw:summary:"
-_SUMMARY_TTL = 3600  # 1 hour
+_PREFIX = "llmgw:summary:"
+_TTL = 3600  # 1 hour
 
 _ENTITY_PATTERNS = [
     re.compile(r'\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b'),
@@ -49,14 +61,7 @@ async def _client() -> aioredis.Redis:
     return _redis
 
 
-def _extract_entities(text: str) -> list[str]:
-    entities = []
-    for pattern in _ENTITY_PATTERNS:
-        entities.extend(pattern.findall(text))
-    return list(set(entities))[:20]
-
-
-def _message_text(msg: Message) -> str:
+def _msg_text(msg: Message) -> str:
     if isinstance(msg.content, str):
         return msg.content
     if isinstance(msg.content, list):
@@ -67,75 +72,121 @@ def _message_text(msg: Message) -> str:
     return ""
 
 
-def _split_conversation(messages: list[Message]) -> tuple[list[Message], list[Message]]:
-    settings = get_settings()
-    trigger = settings.sliding_window_trigger_turns
-    keep = settings.sliding_window_keep_turns
-
-    non_system = [m for m in messages if (m.role if hasattr(m, "role") else m.get("role")) != "system"]
-    if len(non_system) <= trigger:
-        return [], messages
-
-    system_msgs = [m for m in messages if (m.role if hasattr(m, "role") else m.get("role")) == "system"]
-    non_system_msgs = [m for m in messages if (m.role if hasattr(m, "role") else m.get("role")) != "system"]
-
-    cutoff = max(0, len(non_system_msgs) - keep)
-    old_msgs = non_system_msgs[:cutoff]
-    recent_msgs = non_system_msgs[cutoff:]
-
-    return old_msgs, system_msgs + recent_msgs
+def _extract_entities(text: str) -> list[str]:
+    found = []
+    for p in _ENTITY_PATTERNS:
+        found.extend(p.findall(text))
+    return list(set(found))[:20]
 
 
-def _build_summary_prompt(old_messages: list[Message]) -> str:
-    conversation = "\n".join(
-        f"{(m.role if hasattr(m, 'role') else m.get('role', 'user')).upper()}: {_message_text(m)}"
-        for m in old_messages
+def _build_initial_prompt(turns: list[Message]) -> str:
+    conv = "\n".join(
+        f"{(m.role if hasattr(m, 'role') else m.get('role', 'user')).upper()}: {_msg_text(m)}"
+        for m in turns
     )
     return (
-        "Summarize the following conversation history concisely. "
-        "Preserve all: decisions made, specific names/values/URLs mentioned, "
-        "technical details, and any explicit user requirements. "
-        "Output as a compact paragraph.\n\n"
-        f"CONVERSATION:\n{conversation}"
+        "Summarize the following conversation history. "
+        "Be concise but complete. Preserve: decisions made, specific names/values/URLs, "
+        "technical details, explicit user requirements, and open questions. "
+        "Format as a compact paragraph.\n\n"
+        f"CONVERSATION:\n{conv}"
     )
 
 
-async def _get_cached_summary(session_id: str) -> Optional[str]:
-    if not session_id:
-        return None
+def _build_incremental_prompt(existing_summary: str, new_turns: list[Message]) -> str:
+    conv = "\n".join(
+        f"{(m.role if hasattr(m, 'role') else m.get('role', 'user')).upper()}: {_msg_text(m)}"
+        for m in new_turns
+    )
+    return (
+        "You have an existing conversation summary and additional turns that happened after it. "
+        "Merge them into a single updated summary. "
+        "Preserve all details from both. Be concise but complete.\n\n"
+        f"EXISTING SUMMARY:\n{existing_summary}\n\n"
+        f"NEW TURNS (to merge in):\n{conv}\n\n"
+        "Output only the merged summary as a compact paragraph."
+    )
+
+
+async def _load_state(session_id: str) -> Optional[dict]:
     try:
         client = await _client()
-        return await client.get(_SUMMARY_PREFIX + session_id)
+        raw = await client.get(_PREFIX + session_id)
+        if raw:
+            return json.loads(raw)
     except Exception:
-        return None
+        pass
+    return None
 
 
-async def _compute_and_cache_summary(session_id: str, old_messages: list[Message]) -> None:
-    """Background task: summarize old turns and store in Redis."""
+async def _save_state(session_id: str, summary: str, summarized_through: int) -> None:
+    state = {
+        "summary": summary,
+        "summarized_through": summarized_through,
+        "created_at": int(time.time()),
+    }
+    try:
+        client = await _client()
+        await client.setex(_PREFIX + session_id, _TTL, json.dumps(state))
+        logger.info("summary_saved", session_id=session_id, through=summarized_through, chars=len(summary))
+    except Exception as e:
+        logger.warning("summary_save_failed", error=str(e))
+
+
+async def _summarize_initial(
+    session_id: str,
+    non_system: list[Message],
+    cutoff: int,
+) -> None:
+    """Background: summarize turns 0..cutoff-1, store state."""
+    turns_to_summarize = non_system[:cutoff]
     try:
         import litellm
-        summary_prompt = _build_summary_prompt(old_messages)
-        response = await litellm.acompletion(
+        prompt = _build_initial_prompt(turns_to_summarize)
+        resp = await litellm.acompletion(
             model="anthropic/claude-haiku-4-5",
-            messages=[{"role": "user", "content": summary_prompt}],
-            max_tokens=300,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=400,
             temperature=0,
         )
-        summary_text = response.choices[0].message.content.strip()
-        client = await _client()
-        await client.setex(_SUMMARY_PREFIX + session_id, _SUMMARY_TTL, summary_text)
-        logger.info("summary_cached", session_id=session_id, chars=len(summary_text))
+        summary = resp.choices[0].message.content.strip()
     except Exception as e:
-        # Fallback: cache entity list so at least something is available next time
-        try:
-            old_text = " ".join(_message_text(m) for m in old_messages)
-            entities = _extract_entities(old_text)
-            fallback = f"[Summary unavailable. Key entities: {', '.join(entities)}]"
-            client = await _client()
-            await client.setex(_SUMMARY_PREFIX + session_id, _SUMMARY_TTL, fallback)
-        except Exception:
-            pass
-        logger.warning("summary_compute_failed", error=str(e))
+        # Fallback: entity list
+        old_text = " ".join(_msg_text(m) for m in turns_to_summarize)
+        entities = _extract_entities(old_text)
+        summary = f"[Earlier conversation — key entities: {', '.join(entities) or 'none'}]"
+        logger.warning("summary_initial_failed", error=str(e))
+
+    await _save_state(session_id, summary, summarized_through=cutoff - 1)
+
+
+async def _summarize_incremental(
+    session_id: str,
+    existing_summary: str,
+    old_summarized_through: int,
+    non_system: list[Message],
+    new_cutoff: int,
+) -> None:
+    """Background: extend existing summary to cover turns old_summarized_through+1 .. new_cutoff-1."""
+    new_turns = non_system[old_summarized_through + 1 : new_cutoff]
+    if not new_turns:
+        return
+    try:
+        import litellm
+        prompt = _build_incremental_prompt(existing_summary, new_turns)
+        resp = await litellm.acompletion(
+            model="anthropic/claude-haiku-4-5",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=500,
+            temperature=0,
+        )
+        summary = resp.choices[0].message.content.strip()
+    except Exception as e:
+        # Keep old summary on failure — better than losing it
+        summary = existing_summary
+        logger.warning("summary_incremental_failed", error=str(e))
+
+    await _save_state(session_id, summary, summarized_through=new_cutoff - 1)
 
 
 async def apply(
@@ -143,37 +194,72 @@ async def apply(
     session_id: Optional[str] = None,
 ) -> tuple[list[Message], list[str]]:
     """
-    Returns (compressed_messages, techniques_applied).
+    Returns (processed_messages, techniques_applied).
 
-    If session has a cached summary (Redis hit):
-      → inject summary + recent turns immediately (fast path)
-    If no cached summary (Redis miss):
-      → return original messages uncompressed (zero latency)
-      → fire background task to compute + cache summary
-      → next request for this session will use cache
+    Fast path  (Redis hit)  → inject summary + exact turns after it, < 1ms overhead
+    Slow path  (Redis miss) → pass through uncompressed, fire background summarization
+    Re-trigger             → when unsummarized turns exceed RE_SUMMARIZE_TRIGGER,
+                              fire incremental background re-summarization
     """
-    old_msgs, recent_msgs = _split_conversation(messages)
+    settings = get_settings()
+    trigger = settings.sliding_window_trigger_turns
+    keep = settings.sliding_window_keep_turns
+    re_trigger = settings.sliding_window_re_summarize_turns
 
-    if not old_msgs:
+    system_msgs = [m for m in messages if (m.role if hasattr(m, "role") else m.get("role")) == "system"]
+    non_system = [m for m in messages if (m.role if hasattr(m, "role") else m.get("role")) != "system"]
+
+    # Not enough turns to trigger summarization
+    if len(non_system) <= trigger:
         return messages, []
 
-    # Fast path: check if summary already cached for this session
-    cached_summary = await _get_cached_summary(session_id) if session_id else None
+    if not session_id:
+        # No session tracking — fall back to naive truncation (keep last N turns)
+        cutoff = max(0, len(non_system) - keep)
+        if cutoff == 0:
+            return messages, []
+        return system_msgs + non_system[cutoff:], ["sliding_window_truncate"]
 
-    if cached_summary:
+    # Load existing session state
+    state = await _load_state(session_id)
+
+    if state:
+        summarized_through: int = state["summarized_through"]
+        cached_summary: str = state["summary"]
+
+        # Turns that come after the summary (guaranteed no dropped turns)
+        unsummarized = non_system[summarized_through + 1 :]
+
+        # If unsummarized turns have grown large → fire incremental re-summarization
+        if len(unsummarized) > re_trigger:
+            new_cutoff = max(0, len(non_system) - keep)
+            if new_cutoff > summarized_through + 1:
+                asyncio.create_task(
+                    _summarize_incremental(
+                        session_id, cached_summary, summarized_through, non_system, new_cutoff
+                    ),
+                    name=f"summary_incr:{session_id}",
+                )
+                logger.info(
+                    "incremental_summary_scheduled",
+                    session_id=session_id,
+                    old_through=summarized_through,
+                    new_cutoff=new_cutoff,
+                )
+
+        # Inject summary message + all unsummarized turns
         summary_msg = Message(
             role="system",
-            content=f"[SESSION CONTEXT — Earlier conversation summary]: {cached_summary}",
+            content=f"[SESSION CONTEXT — Earlier conversation summary]:\n{cached_summary}",
         )
-        return [summary_msg] + recent_msgs, ["sliding_window_cached"]
+        return system_msgs + [summary_msg] + unsummarized, ["sliding_window_cached"]
 
-    # Miss: serve uncompressed, fire background summarization
-    if session_id:
-        asyncio.create_task(
-            _compute_and_cache_summary(session_id, old_msgs),
-            name=f"summary:{session_id}",
-        )
-        logger.info("summary_scheduled", session_id=session_id, old_turns=len(old_msgs))
+    # No state: pass through uncompressed, fire initial summarization in background
+    cutoff = max(0, len(non_system) - keep)
+    asyncio.create_task(
+        _summarize_initial(session_id, non_system, cutoff),
+        name=f"summary_init:{session_id}",
+    )
+    logger.info("summary_initial_scheduled", session_id=session_id, turns=len(non_system), cutoff=cutoff)
 
-    # Return original messages — no latency penalty on first trigger
     return messages, []

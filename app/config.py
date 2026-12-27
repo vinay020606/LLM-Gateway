@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     dedup_similarity_threshold: float = 0.90
     sliding_window_trigger_turns: int = 8
     sliding_window_keep_turns: int = 4
+    sliding_window_re_summarize_turns: int = 6  # re-summarize when this many unsummarized turns accumulate
 
     class Config:
         env_file = ".env"
