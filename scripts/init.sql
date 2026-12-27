@@ -58,7 +58,14 @@ CREATE TABLE IF NOT EXISTS traces (
     -- Cost
     actual_usd          FLOAT,
     projected_usd       FLOAT,
-    saved_usd           FLOAT
+    saved_usd           FLOAT,
+
+    -- Security
+    injection_detected  BOOLEAN DEFAULT FALSE,
+    injection_risk      TEXT DEFAULT 'none',
+
+    -- Budget
+    budget_remaining_usd FLOAT
 );
 
 CREATE INDEX IF NOT EXISTS idx_traces_created ON traces (created_at DESC);

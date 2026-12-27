@@ -20,7 +20,7 @@ from app.security.injection import detect as detect_injection
 from app.budget import check_and_reserve, record_spend
 from app.judge import maybe_evaluate
 from app.telemetry import trace as tracer
-from app.telemetry.metrics import classifier_latency_ms, compression_ratio
+from app.telemetry.metrics import classifier_latency_ms, compression_ratio, injection_detections_total, budget_exceeded_total
 import structlog
 
 logger = structlog.get_logger()
@@ -40,6 +40,8 @@ async def handle(request: ChatCompletionRequest) -> dict:
         inj = detect_injection(request.messages)
         trace.injection_detected = inj.detected
         trace.injection_risk = inj.risk_level
+        if inj.detected:
+            injection_detections_total.labels(risk_level=inj.risk_level, action=inj.action).inc()
         if inj.action == "block":
             raise ValueError(f"Request blocked: prompt injection detected (risk={inj.risk_level})")
 
@@ -54,6 +56,7 @@ async def handle(request: ChatCompletionRequest) -> dict:
         # Stage 2b: Budget + rate limit check (after classification — real token count)
         allowed, reason = await check_and_reserve(request.user_id, classifier_result.original_tokens)
         if not allowed:
+            budget_exceeded_total.labels(reason=reason.split(":")[0]).inc()
             raise ValueError(f"Request denied: {reason}")
 
         # Stage 3: Evaluate routing rules
@@ -147,6 +150,8 @@ async def handle_stream(request: ChatCompletionRequest) -> AsyncGenerator[str, N
         inj = detect_injection(request.messages)
         trace.injection_detected = inj.detected
         trace.injection_risk = inj.risk_level
+        if inj.detected:
+            injection_detections_total.labels(risk_level=inj.risk_level, action=inj.action).inc()
         if inj.action == "block":
             raise ValueError(f"Request blocked: prompt injection detected (risk={inj.risk_level})")
 
@@ -161,6 +166,7 @@ async def handle_stream(request: ChatCompletionRequest) -> AsyncGenerator[str, N
         # Stage 2b: budget + rate limit
         allowed, reason = await check_and_reserve(request.user_id, classifier_result.original_tokens)
         if not allowed:
+            budget_exceeded_total.labels(reason=reason.split(":")[0]).inc()
             raise ValueError(f"Request denied: {reason}")
 
         # Stage 3: routing rules

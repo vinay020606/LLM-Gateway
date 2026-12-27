@@ -16,7 +16,7 @@ async def write(record: TraceRecord) -> str:
     trace_id = record.trace_id or str(uuid.uuid4())
     try:
         engine = await get_engine()
-        async with engine.connect() as conn:
+        async with engine.begin() as conn:
             await conn.execute(
                 text("""
                     INSERT INTO traces (
@@ -26,7 +26,8 @@ async def write(record: TraceRecord) -> str:
                         method, provider, model, cache_hit, cache_level,
                         prompt_tokens, completion_tokens, ttft_ms, total_latency_ms,
                         finish_reason, error,
-                        actual_usd, projected_usd, saved_usd
+                        actual_usd, projected_usd, saved_usd,
+                        injection_detected, injection_risk, budget_remaining_usd
                     ) VALUES (
                         :trace_id, :session_id, :user_id, :tag,
                         :original_tokens, :composite_score, :tier, :classifier_latency_ms,
@@ -34,7 +35,8 @@ async def write(record: TraceRecord) -> str:
                         :method, :provider, :model, :cache_hit, :cache_level,
                         :prompt_tokens, :completion_tokens, :ttft_ms, :total_latency_ms,
                         :finish_reason, :error,
-                        :actual_usd, :projected_usd, :saved_usd
+                        :actual_usd, :projected_usd, :saved_usd,
+                        :injection_detected, :injection_risk, :budget_remaining_usd
                     )
                 """),
                 {
@@ -63,6 +65,9 @@ async def write(record: TraceRecord) -> str:
                     "actual_usd": record.actual_usd,
                     "projected_usd": record.projected_usd,
                     "saved_usd": record.saved_usd,
+                    "injection_detected": record.injection_detected,
+                    "injection_risk": record.injection_risk,
+                    "budget_remaining_usd": record.budget_remaining_usd,
                 },
             )
             await conn.commit()

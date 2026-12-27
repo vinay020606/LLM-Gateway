@@ -2,7 +2,7 @@
 Prometheus metrics — aligns with OpenTelemetry GenAI semantic conventions.
 Exposed at GET /metrics.
 """
-from prometheus_client import Counter, Histogram, Gauge, CollectorRegistry
+from prometheus_client import Counter, Histogram, CollectorRegistry
 
 REGISTRY = CollectorRegistry()
 
@@ -83,5 +83,27 @@ classifier_latency_ms = Histogram(
     "llmgw_classifier_latency_ms",
     "Classifier latency in milliseconds",
     buckets=[1, 2, 3, 5, 10, 20],
+    registry=REGISTRY,
+)
+
+injection_detections_total = Counter(
+    "llmgw_injection_detections_total",
+    "Prompt injection detections by risk level and action",
+    ["risk_level", "action"],
+    registry=REGISTRY,
+)
+
+budget_exceeded_total = Counter(
+    "llmgw_budget_exceeded_total",
+    "Requests denied due to budget or rate limit",
+    ["reason"],
+    registry=REGISTRY,
+)
+
+judge_scores = Histogram(
+    "llmgw_judge_score",
+    "LLM-as-judge quality scores for small-tier responses",
+    ["model"],
+    buckets=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     registry=REGISTRY,
 )

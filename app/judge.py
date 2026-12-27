@@ -19,6 +19,7 @@ import litellm
 import structlog
 from app.db import get_engine
 from sqlalchemy import text
+from app.telemetry.metrics import judge_scores as judge_score_histogram
 
 logger = structlog.get_logger()
 
@@ -111,6 +112,7 @@ async def _evaluate(
             """), {"trace_id": trace_id, "model_id": model_id,
                    "score": score, "flagged": flagged})
 
+        judge_score_histogram.labels(model=model_id).observe(score)
         logger.info("judge_scored", trace_id=trace_id, score=score, flagged=flagged)
 
     except Exception as e:
