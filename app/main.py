@@ -117,6 +117,12 @@ async def user_budget(user_id: str):
     return data
 
 
+@app.get("/admin/circuit-breakers")
+async def circuit_breaker_status():
+    from app.providers.circuit_breaker import get_status
+    return await get_status()
+
+
 @app.get("/admin/providers")
 async def list_providers():
     from app.providers.registry import _DEFAULT_PROVIDERS

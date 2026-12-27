@@ -18,6 +18,7 @@ from app.models import (
     RoutingMethod, RoutingTier, Message, TraceRecord,
 )
 from app.providers.registry import get_providers_for_tier, get_provider_by_model, calculate_cost
+from app.providers.circuit_breaker import is_open, record_failure, record_success
 from app.rules.engine import RuleDecision
 from app.cache import semantic as semantic_cache
 from app.telemetry import metrics
@@ -171,9 +172,12 @@ async def route(
     if not candidates:
         raise RuntimeError("No available providers found")
 
-    # Step 4: try candidates in order (cheapest first)
+    # Step 4: try candidates in order (cheapest first), skipping open circuits
     last_error = None
     for provider in candidates:
+        if await is_open(provider.provider):
+            logger.info("circuit_skip", provider=provider.provider, model=provider.model_id)
+            continue
         try:
             response, prompt_tokens, completion_tokens, ttft_ms = await _call_provider(
                 provider.model_id,
@@ -219,6 +223,7 @@ async def route(
             trace.saved_usd = max(0, projected_cost - actual_cost)
             trace.finish_reason = response_dict.get("choices", [{}])[0].get("finish_reason", "")
 
+            await record_success(provider.provider)
             decision = RoutingDecision(
                 method=method_val,
                 provider=provider.provider,
@@ -230,6 +235,7 @@ async def route(
 
         except Exception as e:
             last_error = e
+            await record_failure(provider.provider)
             logger.warning("provider_failed", provider=provider.provider, model=provider.model_id, error=str(e))
             metrics.errors_total.labels(provider=provider.provider, error_type=type(e).__name__).inc()
             continue
@@ -293,6 +299,9 @@ async def route_stream(
     # ── Try providers with fallback ────────────────────────────────────────────
     last_error = None
     for provider in candidates:
+        if await is_open(provider.provider):
+            logger.info("circuit_skip_stream", provider=provider.provider)
+            continue
         try:
             kwargs = _build_kwargs(provider.model_id, optimization_messages, request, stream=True)
             t0 = time.perf_counter()
@@ -377,10 +386,12 @@ async def route_stream(
             trace.projected_usd = projected_cost
             trace.saved_usd = max(0, projected_cost - actual_cost)
             trace.finish_reason = reconstructed["choices"][0]["finish_reason"]
+            await record_success(provider.provider)
             return
 
         except Exception as e:
             last_error = e
+            await record_failure(provider.provider)
             logger.warning("stream_provider_failed", provider=provider.provider, model=provider.model_id, error=str(e))
             metrics.errors_total.labels(provider=provider.provider, error_type=type(e).__name__).inc()
             continue
