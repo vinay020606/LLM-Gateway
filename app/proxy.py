@@ -63,7 +63,7 @@ async def handle(request: ChatCompletionRequest) -> dict:
         )
 
         # Stage 4: Token optimization (AFTER classification)
-        opt_result = await opt_pipeline.run(request, classifier_result.original_tokens)
+        opt_result = await opt_pipeline.run(request, classifier_result.original_tokens, classifier_result.tier)
         trace.compressed_tokens = opt_result.compressed_tokens
         trace.techniques_applied = opt_result.techniques_applied
         trace.compression_ratio = opt_result.compression_ratio
@@ -169,8 +169,8 @@ async def handle_stream(request: ChatCompletionRequest) -> AsyncGenerator[str, N
             latency_critical=request.latency_critical,
         )
 
-        # Stage 3: token optimization (after classification)
-        opt_result = await opt_pipeline.run(request, classifier_result.original_tokens)
+        # Stage 4: token optimization (after classification)
+        opt_result = await opt_pipeline.run(request, classifier_result.original_tokens, classifier_result.tier)
         trace.compressed_tokens = opt_result.compressed_tokens
         trace.techniques_applied = opt_result.techniques_applied
         trace.compression_ratio = opt_result.compression_ratio

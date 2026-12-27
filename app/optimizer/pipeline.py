@@ -5,6 +5,7 @@ IMPORTANT: classification must happen on ORIGINAL messages before this runs.
 """
 from app.models import ChatCompletionRequest, OptimizationResult, Message
 from app.optimizer import dedup, sliding_window
+from app.optimizer.minifier import minify
 from app.config import get_settings
 
 
@@ -21,7 +22,8 @@ def _count_tokens(messages: list[Message]) -> int:
     return max(1, total)
 
 
-async def run(request: ChatCompletionRequest, original_tokens: int) -> OptimizationResult:
+async def run(request: ChatCompletionRequest, original_tokens: int, tier=None) -> OptimizationResult:
+    from app.models import RoutingTier
     messages = list(request.messages)
     techniques: list[str] = []
 
@@ -33,6 +35,12 @@ async def run(request: ChatCompletionRequest, original_tokens: int) -> Optimizat
     # Step 2: sliding window + summarization (for long sessions)
     messages, sw_techniques = await sliding_window.apply(messages)
     techniques.extend(sw_techniques)
+
+    # Step 3: prompt minification (filler strip + optional Haiku rewrite)
+    effective_tier = tier or RoutingTier.SMALL
+    messages, was_minified = await minify(messages, effective_tier)
+    if was_minified:
+        techniques.append("prompt_minify")
 
     compressed_tokens = _count_tokens(messages)
     ratio = 1.0 - (compressed_tokens / original_tokens) if original_tokens > 0 else 0.0
