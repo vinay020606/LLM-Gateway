@@ -65,6 +65,18 @@ CREATE INDEX IF NOT EXISTS idx_traces_created ON traces (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_user ON traces (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_provider ON traces (provider, created_at DESC);
 
+-- LLM-as-judge quality scores (2% sample of small-tier responses)
+CREATE TABLE IF NOT EXISTS judge_scores (
+    trace_id    TEXT PRIMARY KEY,
+    model_id    TEXT NOT NULL,
+    score       FLOAT NOT NULL,       -- 1.0–10.0 quality score from Opus
+    flagged     BOOLEAN DEFAULT FALSE, -- true when score < 6 (likely underrouted)
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_judge_flagged ON judge_scores (flagged, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_judge_model ON judge_scores (model_id, created_at DESC);
+
 -- Routing rules
 CREATE TABLE IF NOT EXISTS routing_rules (
     id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

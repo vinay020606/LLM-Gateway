@@ -18,6 +18,7 @@ from app.rules.engine import evaluate as evaluate_rules
 from app.router import route, route_stream
 from app.security.injection import detect as detect_injection
 from app.budget import check_and_reserve, record_spend
+from app.judge import maybe_evaluate
 from app.telemetry import trace as tracer
 from app.telemetry.metrics import classifier_latency_ms, compression_ratio
 import structlog
@@ -77,9 +78,20 @@ async def handle(request: ChatCompletionRequest) -> dict:
             trace=trace,
         )
 
-        # Record actual spend (background — never blocks response)
+        # Record actual spend (background)
         if request.user_id and trace.actual_usd > 0:
             asyncio.create_task(record_spend(request.user_id, trace.actual_usd))
+
+        # LLM-as-judge: 2% sample of small-tier responses (background, never blocks)
+        response_content = ""
+        try:
+            response_content = response["choices"][0]["message"]["content"] or ""
+        except Exception:
+            pass
+        asyncio.create_task(maybe_evaluate(
+            request.messages, response_content,
+            classifier_result.tier.value, trace.trace_id, trace.model,
+        ))
 
         # Stage 5: Return response with gateway headers
         total_ms = int((time.perf_counter() - t0) * 1000)
