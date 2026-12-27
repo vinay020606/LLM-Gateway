@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLM Gateway — Observability: Prometheus, Grafana & OpenTelemetry</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #fff; color: #111; font-family: "Courier New", monospace; font-size: 14px; line-height: 1.7; padding: 48px; max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: bold; border-bottom: 2px solid #111; padding-bottom: 8px; margin-bottom: 32px; }
+  h2 { font-size: 16px; font-weight: bold; margin: 40px 0 12px; border-left: 4px solid #111; padding-left: 10px; }
+  h3 { font-size: 14px; font-weight: bold; margin: 24px 0 8px; }
+  p { margin-bottom: 12px; }
+  pre { background: #f4f4f4; border: 1px solid #ccc; padding: 16px; margin: 16px 0; overflow-x: auto; white-space: pre; font-size: 12px; line-height: 1.5; }
+  code { background: #f4f4f4; padding: 2px 5px; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  th { background: #111; color: #fff; padding: 8px 12px; text-align: left; font-size: 12px; }
+  td { padding: 7px 12px; border: 1px solid #ccc; font-size: 12px; vertical-align: top; }
+  tr:nth-child(even) { background: #f9f9f9; }
+  .section-num { color: #888; font-size: 12px; margin-right: 6px; }
+  .label { display: inline-block; background: #111; color: #fff; font-size: 11px; padding: 1px 6px; margin-right: 4px; }
+  .label.grey { background: #666; }
+  .label.light { background: #ccc; color: #111; }
+  ul { margin: 8px 0 12px 20px; }
+  li { margin-bottom: 4px; }
+  .flow { font-family: monospace; font-size: 12px; background: #f4f4f4; border: 1px solid #ccc; padding: 16px; margin: 16px 0; white-space: pre; }
+  hr { border: none; border-top: 1px solid #ccc; margin: 40px 0; }
+  .note { background: #f4f4f4; border-left: 3px solid #111; padding: 10px 14px; margin: 12px 0; font-size: 12px; }
+  .toc a { color: #111; text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  .toc li { margin-bottom: 2px; }
+</style>
+</head>
+<body>
+
+<h1>LLM Gateway — Observability Stack<br><span style="font-size:14px;font-weight:normal;">Prometheus · Grafana · OpenTelemetry Conventions · PostgreSQL Traces</span></h1>
+
+<ul class="toc" style="margin:0 0 32px 0;line-height:2;">
+  <li><a href="#s1">1. What observability means in this gateway</a></li>
+  <li><a href="#s2">2. The three layers and what each does</a></li>
+  <li><a href="#s3">3. Prometheus — how it works, what we expose</a></li>
+  <li><a href="#s4">4. Every metric: name, type, labels, and what to alert on</a></li>
+  <li><a href="#s5">5. Grafana — configuration and auto-provisioning</a></li>
+  <li><a href="#s6">6. The 14-panel dashboard: what each panel shows and why</a></li>
+  <li><a href="#s7">7. PostgreSQL traces — the full per-request record</a></li>
+  <li><a href="#s8">8. OpenTelemetry — why we follow its conventions</a></li>
+  <li><a href="#s9">9. How OTel would upgrade this stack (what it adds)</a></li>
+  <li><a href="#s10">10. Data flow end to end</a></li>
+  <li><a href="#s11">11. Alert rules you should configure</a></li>
+  <li><a href="#s12">12. Common PromQL queries for LLM debugging</a></li>
+</ul>
+
+<hr>
+
+<h2 id="s1"><span class="section-num">1.</span> What Observability Means in This Gateway</h2>
+
+<p>A regular web API has one observability question: is it fast and is it up? An LLM gateway has four:</p>
+
+<ul>
+  <li><strong>Is the routing correct?</strong> — Are complex prompts going to large models, or are we wasting $75/M tokens on simple questions?</li>
+  <li><strong>What is this costing?</strong> — Token spend is invisible to standard HTTP monitoring. A spike in cost looks identical to a spike in latency from a network perspective.</li>
+  <li><strong>Is quality degrading?</strong> — Model responses that are factually wrong or underspecified do not produce errors. They produce happy HTTP 200s.</li>
+  <li><strong>Are providers healthy?</strong> — Anthropic 429, Gemini 503, and OpenAI timeout all look like different things. The gateway needs to track them as a coherent signal.</li>
+</ul>
+
+<p>This stack answers all four using three complementary systems:</p>
+
+<table>
+  <tr><th>System</th><th>Granularity</th><th>Retention</th><th>Primary use</th></tr>
+  <tr><td>Prometheus + Grafana</td><td>Aggregate per minute</td><td>15 days (default)</td><td>Real-time dashboards, alerting, rate/cost trending</td></tr>
+  <tr><td>PostgreSQL traces</td><td>Per request (every field)</td><td>Indefinite (you control)</td><td>Debugging individual requests, billing, audit trail</td></tr>
+  <tr><td>OpenTelemetry conventions</td><td>Naming standard</td><td>N/A (a standard, not a system)</td><td>Metric name interoperability, vendor portability</td></tr>
+</table>
+
+<hr>
+
+<h2 id="s2"><span class="section-num">2.</span> The Three Layers and What Each Does</h2>
+
+<div class="flow">
+REQUEST arrives at gateway
+        │
+        ▼
+  proxy.py pipeline runs
+  (classify → budget → optimize → route → respond)
+        │
+        ├─── Synchronous (< 1ms overhead)
+        │      Prometheus counters/histograms updated inline
+        │      No network hop — in-process Python objects
+        │
+        └─── Background async tasks (after response sent)
+               ├─ trace.write_background()   → PostgreSQL INSERT
+               ├─ record_spend()             → Redis INCRBY (budget)
+               └─ maybe_evaluate()           → LLM-as-judge (2% sample)
+</div>
+
+<p>Prometheus updates are synchronous and in-process — they are counter increments on Python objects. Zero network overhead. The expensive operations (database write, Redis write) always run after the HTTP response is already sent using <code>asyncio.create_task()</code>.</p>
+
+<hr>
+
+<h2 id="s3"><span class="section-num">3.</span> Prometheus — How It Works, What We Expose</h2>
+
+<h3>How Prometheus Works</h3>
+
+<p>Prometheus is a <strong>pull-based</strong> time series database. Rather than the application pushing metrics to Prometheus, Prometheus scrapes a <code>/metrics</code> HTTP endpoint on the application at a configured interval (every 15 seconds by default in this setup).</p>
+
+<div class="flow">
+Your App                   Prometheus Server
+   │                              │
+   │  GET /metrics ◄──────────── │  (every 15s)
+   │                              │
+   │  llmgw_requests_total 1234  │
+   │  llmgw_cost_usd_total 0.84  │
+   │  llmgw_latency_seconds{...} │
+   │ ─────────────────────────── ▶│  stores as time series
+   │                              │
+                                  │
+                        Grafana queries Prometheus
+                        via PromQL at dashboard load
+</div>
+
+<h3>Metric Types We Use</h3>
+
+<table>
+  <tr><th>Type</th><th>What it stores</th><th>Example in gateway</th></tr>
+  <tr><td><strong>Counter</strong></td><td>A value that only goes up. Reset to 0 on restart.</td><td><code>llmgw_requests_total</code> — total requests ever processed</td></tr>
+  <tr><td><strong>Histogram</strong></td><td>Observations bucketed by value. Gives p50/p95/p99 via PromQL.</td><td><code>llmgw_request_latency_seconds</code> — latency distribution</td></tr>
+</table>
+
+<div class="note">We do not use Gauges (point-in-time values that go up and down) because all our metrics are rates or distributions. A gauge for "current active requests" would be useful but adds state management complexity we avoid.</div>
+
+<h3>How We Register Metrics</h3>
+
+<p>All metrics use a custom <code>CollectorRegistry()</code> rather than the default global registry. This prevents conflicts when running multiple workers.</p>
+
+<pre>
+# app/telemetry/metrics.py
+
+from prometheus_client import Counter, Histogram, CollectorRegistry
+
+REGISTRY = CollectorRegistry()
+
+requests_total = Counter(
+    "llmgw_requests_total",
+    "Total requests processed",
+    ["method", "tier", "provider", "model", "cache_hit"],  ← label dimensions
+    registry=REGISTRY,
+)
+</pre>
+
+<p>Labels are the dimensions you can slice by in Grafana. Every combination of label values becomes a separate time series in Prometheus. Keep labels low-cardinality — never use <code>user_id</code> or <code>trace_id</code> as a label (that creates millions of series).</p>
+
+<h3>How the /metrics Endpoint Works</h3>
+
+<pre>
+# app/main.py
+
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from app.telemetry.metrics import REGISTRY
+
+@app.get("/metrics")
+def metrics():
+    return Response(
+        content=generate_latest(REGISTRY),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+</pre>
+
+<p>Prometheus scrapes this endpoint every 15 seconds (configured in <code>grafana/provisioning/prometheus.yml</code>). The response is plain text in the Prometheus exposition format.</p>
+
+<hr>
+
+<h2 id="s4"><span class="section-num">4.</span> Every Metric: Name, Type, Labels, What to Alert On</h2>
+
+<table>
+  <tr>
+    <th>Metric name</th>
+    <th>Type</th>
+    <th>Labels</th>
+    <th>What it tracks</th>
+    <th>Alert threshold</th>
+  </tr>
+  <tr>
+    <td><code>llmgw_requests_total</code></td>
+    <td>Counter</td>
+    <td>method, tier, provider, model, cache_hit</td>
+    <td>Every request that completes (or errors)</td>
+    <td>Sudden drop → gateway down. Sudden spike → potential abuse.</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_request_latency_seconds</code></td>
+    <td>Histogram</td>
+    <td>method, provider, model</td>
+    <td>End-to-end latency from request received to response sent</td>
+    <td>p99 &gt; 10s for 5+ minutes</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_ttft_seconds</code></td>
+    <td>Histogram</td>
+    <td>provider, model</td>
+    <td>Time to first token (streaming only)</td>
+    <td>p95 &gt; 3s for a provider → potential provider issue</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_cost_usd_total</code></td>
+    <td>Counter</td>
+    <td>provider, model, tag</td>
+    <td>Actual USD spent on LLM API calls</td>
+    <td>rate &gt; $5/hr unexpectedly</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_cost_saved_usd_total</code></td>
+    <td>Counter</td>
+    <td>provider, model</td>
+    <td>USD saved vs routing every request to the most expensive model</td>
+    <td>Drops near zero → routing classifier is broken, everything going to large tier</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_tokens_input_total</code></td>
+    <td>Counter</td>
+    <td>provider, model</td>
+    <td>Input tokens consumed (after compression)</td>
+    <td>Sudden spike while request count is flat → compression stopped working</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_tokens_output_total</code></td>
+    <td>Counter</td>
+    <td>provider, model</td>
+    <td>Output tokens generated</td>
+    <td>Useful for cost attribution (output is 3-5x more expensive per token)</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_compression_ratio</code></td>
+    <td>Histogram</td>
+    <td>tier</td>
+    <td>Fraction of tokens removed by optimizer (0 = no compression, 1 = all removed)</td>
+    <td>p50 drops below 0.1 for medium/large tier → optimizer not triggering</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_cache_hits_total</code></td>
+    <td>Counter</td>
+    <td>level (semantic)</td>
+    <td>Cache hits by cache level</td>
+    <td>Drops to zero while requests continue → cache pool disconnected</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_errors_total</code></td>
+    <td>Counter</td>
+    <td>provider, error_type</td>
+    <td>Errors by provider and type (429, 5xx, timeout, etc.)</td>
+    <td>rate &gt; 5% for a provider → fire circuit breaker alert</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_classifier_latency_ms</code></td>
+    <td>Histogram</td>
+    <td>(none)</td>
+    <td>How long the 9-feature classifier takes in milliseconds</td>
+    <td>p99 &gt; 20ms → regex patterns may have catastrophic backtracking</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_injection_detections_total</code></td>
+    <td>Counter</td>
+    <td>risk_level, action</td>
+    <td>Prompt injection attempts detected, by risk tier</td>
+    <td>Spike in high-risk blocks → possible coordinated attack</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_budget_exceeded_total</code></td>
+    <td>Counter</td>
+    <td>reason</td>
+    <td>Requests denied due to daily spend or RPM limit</td>
+    <td>Sustained non-zero → user hitting limit, may need plan upgrade</td>
+  </tr>
+  <tr>
+    <td><code>llmgw_judge_score</code></td>
+    <td>Histogram</td>
+    <td>model</td>
+    <td>LLM-as-judge quality scores (1–10) from 2% sampling of small-tier</td>
+    <td>p10 drops below 4.0 → small tier responses degrading, possible under-routing</td>
+  </tr>
+</table>
+
+<hr>
+
+<h2 id="s5"><span class="section-num">5.</span> Grafana — Configuration and Auto-Provisioning</h2>
+
+<h3>How Auto-Provisioning Works</h3>
+
+<p>Rather than clicking through the Grafana UI to add datasources and dashboards, everything is declared in YAML/JSON files and mounted into the container. Grafana reads them on startup.</p>
+
+<div class="flow">
+docker compose up
+        │
+        ▼
+Grafana container starts
+        │
+        ├─ Reads /etc/grafana/provisioning/datasources/datasources.yaml
+        │    → Adds Prometheus datasource pointing to http://prometheus:9090
+        │    → Marks it as default (Grafana uses it for all panels by default)
+        │
+        ├─ Reads /etc/grafana/provisioning/dashboards/dashboards.yaml
+        │    → Tells Grafana to watch /etc/grafana/dashboards/ for JSON files
+        │    → Any .json file in that directory = a dashboard
+        │
+        └─ Reads /var/lib/grafana/dashboards/llm-gateway.json
+             → 14-panel dashboard loaded automatically
+             → Available at http://localhost:3000
+             → No login required (anonymous access enabled)
+</div>
+
+<h3>Datasource Configuration</h3>
+
+<pre>
+# grafana/provisioning/datasources/datasources.yaml
+
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy        ← Grafana server fetches from Prometheus (not browser)
+    url: http://prometheus:9090   ← Docker network hostname
+    isDefault: true      ← Used when panels don't specify a datasource
+    editable: false      ← Prevents UI changes from drifting from code
+</pre>
+
+<div class="note"><strong>access: proxy vs direct</strong>: "proxy" means Grafana's backend server fetches data from Prometheus — the browser never talks to Prometheus directly. This is correct for Docker Compose where Prometheus is on an internal network. "direct" would mean the user's browser makes the request, which requires Prometheus to be publicly accessible.</div>
+
+<h3>Dashboard Provider Configuration</h3>
+
+<pre>
+# grafana/provisioning/dashboards/dashboards.yaml
+
+apiVersion: 1
+providers:
+  - name: LLM Gateway
+    folder: LLM Gateway          ← Dashboard appears under this folder in UI
+    type: file
+    options:
+      path: /etc/grafana/dashboards   ← Grafana watches this directory
+</pre>
+
+<h3>Docker Compose Volume Mounts</h3>
+
+<pre>
+# docker-compose.yml (Grafana service)
+
+grafana:
+  image: grafana/grafana:11.4.0
+  environment:
+    GF_SECURITY_ADMIN_PASSWORD: admin
+    GF_AUTH_ANONYMOUS_ENABLED: "true"      ← No login needed locally
+  volumes:
+    - ./grafana/provisioning:/etc/grafana/provisioning   ← datasource + dashboard config
+    - ./grafana/dashboards:/var/lib/grafana/dashboards   ← JSON dashboard files
+
+# Prometheus scrape config
+prometheus:
+  image: prom/prometheus:v2.55.1
+  volumes:
+    - ./grafana/provisioning/prometheus.yml:/etc/prometheus/prometheus.yml
+</pre>
+
+<h3>Prometheus Scrape Configuration</h3>
+
+<pre>
+# grafana/provisioning/prometheus.yml
+
+global:
+  scrape_interval: 15s          ← Scrape every 15 seconds
+
+scrape_configs:
+  - job_name: "llm-gateway"
+    static_configs:
+      - targets: ["gateway:8080"]   ← Docker service name + port
+    metrics_path: /metrics          ← Our FastAPI endpoint
+</pre>
+
+<hr>
+
+<h2 id="s6"><span class="section-num">6.</span> The 14-Panel Dashboard: What Each Panel Shows and Why</h2>
+
+<h3>Row 1 — Stat Tiles (the 6-second glance)</h3>
+
+<table>
+  <tr><th>Panel</th><th>PromQL</th><th>Why it's first</th></tr>
+  <tr>
+    <td>Requests / min</td>
+    <td><code>round(sum(rate(llmgw_requests_total[1m])) * 60, 0.01)</code></td>
+    <td>First thing to check: is the gateway receiving traffic?</td>
+  </tr>
+  <tr>
+    <td>Cost / hour (USD)</td>
+    <td><code>sum(rate(llmgw_cost_usd_total[1h])) * 3600</code></td>
+    <td>Your running burn rate. Should trend predictably with request volume.</td>
+  </tr>
+  <tr>
+    <td>Cost Saved / hour</td>
+    <td><code>sum(rate(llmgw_cost_saved_usd_total[1h])) * 3600</code></td>
+    <td>How much cheaper than "send everything to Opus". If this drops to zero, routing is broken.</td>
+  </tr>
+  <tr>
+    <td>Cache Hit Rate</td>
+    <td><code>sum(rate(llmgw_cache_hits_total[5m])) / sum(rate(llmgw_requests_total[5m]))</code></td>
+    <td>Semantic cache efficiency. Should trend up as queries repeat over time.</td>
+  </tr>
+  <tr>
+    <td>Error Rate</td>
+    <td><code>sum(rate(llmgw_errors_total[5m])) / sum(rate(llmgw_requests_total[5m]))</code></td>
+    <td>Provider health proxy. Thresholds: green &lt; 1%, yellow 1–5%, red &gt; 5%.</td>
+  </tr>
+  <tr>
+    <td>Injection Detections</td>
+    <td><code>sum(increase(llmgw_injection_detections_total[1h]))</code></td>
+    <td>Security signal. Should normally be zero. Any non-zero needs investigation.</td>
+  </tr>
+</table>
+
+<h3>Row 2 — Time Series (trend visibility)</h3>
+
+<table>
+  <tr><th>Panel</th><th>What it shows</th></tr>
+  <tr><td>Request Rate by Tier</td><td>Three lines: small/medium/large. The ratio tells you if routing is working. In a healthy system, small tier should be 70–80% of requests.</td></tr>
+  <tr><td>Latency p50 / p95 / p99</td><td>Three percentile lines. p99 spikes before users notice. p95 sustained high means a provider is degraded.</td></tr>
+</table>
+
+<h3>Row 3 — Provider Performance</h3>
+
+<table>
+  <tr><th>Panel</th><th>What it shows</th></tr>
+  <tr><td>TTFT by Provider (p50/p95)</td><td>Time to first token per provider. Directly impacts streaming UX. Anthropic typically 200–400ms, OpenAI 300–600ms.</td></tr>
+  <tr><td>Cost Rate by Provider</td><td>Which provider is costing the most per hour. Tells you if routing correctly prefers cheap providers.</td></tr>
+</table>
+
+<h3>Row 4 — Tokens and Compression</h3>
+
+<table>
+  <tr><th>Panel</th><th>What it shows</th></tr>
+  <tr><td>Token Throughput</td><td>Input and output tokens per minute. Sudden input spike with flat output = cache miss storm (optimization not working).</td></tr>
+  <tr><td>Compression Ratio by Tier</td><td>p50 of how much the optimizer removes. MEDIUM/LARGE should compress more because sliding window triggers more often.</td></tr>
+</table>
+
+<h3>Row 5 — Quality and Security</h3>
+
+<table>
+  <tr><th>Panel</th><th>What it shows</th></tr>
+  <tr><td>Requests by Provider (bar)</td><td>Last-hour distribution. Tells you if fallback is triggering (one provider getting way more than expected).</td></tr>
+  <tr><td>Errors by Type (bar)</td><td>Rate limit vs timeout vs server error. 429s = need better rate limiting. 5xx = provider unstable.</td></tr>
+  <tr><td>Judge Score Distribution</td><td>p50 and p10 quality score from LLM-as-judge. p10 dropping below 4 is an under-routing signal.</td></tr>
+</table>
+
+<h3>Row 6 — Cache and Budget</h3>
+
+<table>
+  <tr><th>Panel</th><th>What it shows</th></tr>
+  <tr><td>Cache Hits by Level</td><td>Semantic cache hits over time. Healthy pattern: hits grow as the system warms up.</td></tr>
+  <tr><td>Budget + Injection Events</td><td>Budget exceeded events (by reason: daily limit vs RPM) and injection blocks side by side. Both are abnormal and warrant investigation.</td></tr>
+</table>
+
+<hr>
+
+<h2 id="s7"><span class="section-num">7.</span> PostgreSQL Traces — the Full Per-Request Record</h2>
+
+<p>Prometheus gives you aggregate statistics. It cannot answer "why did request abc123 go to GPT-4o instead of Haiku?" or "which user spent $3.40 yesterday?". PostgreSQL traces answer those questions.</p>
+
+<h3>Schema</h3>
+
+<pre>
+CREATE TABLE traces (
+    -- Identity
+    trace_id            TEXT PRIMARY KEY,
+    session_id          TEXT,
+    user_id             TEXT,
+    tag                 TEXT,
+
+    -- Classifier output
+    original_tokens     INTEGER,
+    composite_score     FLOAT,
+    tier                TEXT,                -- small / medium / large
+    classifier_latency_ms INTEGER,
+
+    -- Token optimization
+    compressed_tokens   INTEGER,
+    techniques_applied  TEXT[],             -- ['sliding_window_cached', 'prompt_minify']
+    compression_ratio   FLOAT,
+
+    -- Routing decision
+    method              INTEGER,            -- RoutingMethod enum value
+    provider            TEXT,               -- anthropic / openai / google / mistral
+    model               TEXT,               -- claude-haiku-4-5 etc
+    cache_hit           BOOLEAN,
+    cache_level         TEXT,               -- semantic (or null)
+
+    -- Execution results
+    prompt_tokens       INTEGER,            -- actual tokens Anthropic/OpenAI billed
+    completion_tokens   INTEGER,
+    ttft_ms             INTEGER,
+    total_latency_ms    INTEGER,
+    finish_reason       TEXT,
+    error               TEXT,
+
+    -- Cost
+    actual_usd          FLOAT,
+    projected_usd       FLOAT,              -- what it would have cost without routing
+    saved_usd           FLOAT,
+
+    -- Security
+    injection_detected  BOOLEAN,
+    injection_risk      TEXT,               -- none / low / medium / high
+    budget_remaining_usd FLOAT,
+
+    created_at          TIMESTAMPTZ DEFAULT now()
+);
+</pre>
+
+<h3>How Traces Are Written</h3>
+
+<p>Every trace write is a background async task — it never blocks the HTTP response:</p>
+
+<pre>
+# app/proxy.py (after response sent)
+
+asyncio.create_task(tracer.write_background(trace))
+</pre>
+
+<pre>
+# app/telemetry/trace.py
+
+def write_background(record: TraceRecord) -> None:
+    asyncio.create_task(write(record))   ← fire-and-forget
+
+async def write(record: TraceRecord) -> str:
+    engine = await get_engine()
+    async with engine.begin() as conn:
+        await conn.execute(text("INSERT INTO traces ..."), {...})
+        await conn.commit()
+</pre>
+
+<h3>Useful Trace Queries</h3>
+
+<pre>
+-- What did a specific user spend today?
+SELECT user_id, SUM(actual_usd) as total_usd, COUNT(*) as requests
+FROM traces
+WHERE created_at > NOW() - INTERVAL '24h'
+GROUP BY user_id ORDER BY total_usd DESC;
+
+-- Which requests triggered injection detection?
+SELECT trace_id, user_id, injection_risk, created_at
+FROM traces
+WHERE injection_detected = true
+ORDER BY created_at DESC LIMIT 20;
+
+-- What is the routing accuracy over the last hour?
+SELECT tier, provider, model, COUNT(*) as requests, AVG(actual_usd) as avg_cost
+FROM traces
+WHERE created_at > NOW() - INTERVAL '1h'
+GROUP BY tier, provider, model ORDER BY tier, requests DESC;
+
+-- Cost saved by token optimization
+SELECT
+    AVG(original_tokens) as avg_original,
+    AVG(compressed_tokens) as avg_compressed,
+    AVG(compression_ratio) as avg_ratio,
+    SUM(saved_usd) as total_saved_usd
+FROM traces
+WHERE created_at > NOW() - INTERVAL '24h';
+
+-- Sessions with more than 10 turns (candidates for sliding window)
+SELECT session_id, COUNT(*) as turns, SUM(actual_usd) as session_cost
+FROM traces
+WHERE session_id IS NOT NULL AND created_at > NOW() - INTERVAL '24h'
+GROUP BY session_id HAVING COUNT(*) > 10 ORDER BY session_cost DESC;
+</pre>
+
+<hr>
+
+<h2 id="s8"><span class="section-num">8.</span> OpenTelemetry — Why We Follow Its Conventions</h2>
+
+<h3>What OpenTelemetry Is</h3>
+
+<p>OpenTelemetry (OTel) is a vendor-neutral observability standard. It defines:</p>
+<ul>
+  <li>How to name metrics (<strong>semantic conventions</strong>)</li>
+  <li>How to structure distributed traces (<strong>spans</strong>)</li>
+  <li>How to propagate context across service boundaries (<strong>W3C Trace Context</strong>)</li>
+  <li>How to export all of this (<strong>OTLP protocol</strong>)</li>
+</ul>
+
+<p>OTel does not replace Prometheus or Grafana. It is a standard layer that can feed into them, or into Jaeger, Datadog, Honeycomb, New Relic, or any other backend.</p>
+
+<h3>OTel GenAI Semantic Conventions (What We Follow)</h3>
+
+<p>The OTel GenAI working group has defined specific attribute names for LLM operations. We align our Prometheus metrics with these names where possible:</p>
+
+<table>
+  <tr><th>OTel GenAI Attribute</th><th>Our Metric / Trace Field</th><th>Notes</th></tr>
+  <tr><td><code>gen_ai.system</code></td><td><code>provider</code> label</td><td>OTel uses "anthropic", "openai" — we use the same values</td></tr>
+  <tr><td><code>gen_ai.request.model</code></td><td><code>model</code> label</td><td>Exact model ID string</td></tr>
+  <tr><td><code>gen_ai.usage.input_tokens</code></td><td><code>llmgw_tokens_input_total</code></td><td>Tokens in the prompt sent to the provider</td></tr>
+  <tr><td><code>gen_ai.usage.output_tokens</code></td><td><code>llmgw_tokens_output_total</code></td><td>Tokens generated in the response</td></tr>
+  <tr><td><code>gen_ai.operation.name</code></td><td><code>method</code> label (chat)</td><td>Always "chat" for this gateway</td></tr>
+  <tr><td><code>error.type</code></td><td><code>error_type</code> label on errors_total</td><td>429, 503, timeout, etc.</td></tr>
+</table>
+
+<p>By following these conventions, our metrics will be interpretable by any OTel-aware tool without renaming or mapping. If we ever export to Datadog or Honeycomb, the field names mean the same thing.</p>
+
+<h3>Why We Do Not Use OTel Instrumentation Right Now</h3>
+
+<p>Installing the OTel Python SDK (<code>opentelemetry-sdk</code>) would add significant startup overhead and dependency complexity. We get 90% of the value by:</p>
+<ol>
+  <li>Using OTel-compatible metric names (our <code>llmgw_</code> prefix + OTel attribute names)</li>
+  <li>Storing trace data with OTel-compatible field names in PostgreSQL</li>
+  <li>Keeping the architecture ready to export to OTLP with minimal changes</li>
+</ol>
+
+<hr>
+
+<h2 id="s9"><span class="section-num">9.</span> How OTel Would Upgrade This Stack (What It Adds)</h2>
+
+<p>The current stack answers "what happened aggregate" and "what happened for request X". OTel adds a third answer: "what happened step-by-step inside request X across multiple services."</p>
+
+<h3>Distributed Tracing with Spans</h3>
+
+<div class="flow">
+Without OTel (current):
+  Request abc123 took 820ms. Provider: anthropic. Model: claude-haiku-4-5.
+  ← You know the total, nothing about the breakdown.
+
+With OTel spans:
+  Request abc123 — 820ms total
+    ├─ injection_detection     1ms
+    ├─ classify                3ms
+    ├─ budget_check            8ms   ← Redis call
+    ├─ token_optimization     12ms
+    │    ├─ dedup               2ms
+    │    ├─ sliding_window      1ms   (cache hit)
+    │    └─ minifier            9ms
+    ├─ semantic_cache_lookup   22ms   ← pgvector
+    └─ litellm_call           774ms  ← Anthropic API
+         ├─ ttft               190ms
+         └─ stream_complete    584ms
+</div>
+
+<p>Each step becomes a "span" with start time, duration, and attributes. You can see exactly where time went in every request.</p>
+
+<h3>How to Add OTel Spans (What It Would Look Like)</h3>
+
+<pre>
+# If we added OTel instrumentation to proxy.py:
+
+from opentelemetry import trace as otel_trace
+from opentelemetry.semconv.ai import SpanAttributes
+
+tracer = otel_trace.get_tracer("llm-gateway")
+
+async def handle(request: ChatCompletionRequest) -> dict:
+    with tracer.start_as_current_span("llm_gateway.request") as span:
+        span.set_attribute(SpanAttributes.LLM_SYSTEM, "gateway")
+        span.set_attribute(SpanAttributes.LLM_REQUEST_MODEL, request.model)
+
+        with tracer.start_as_current_span("classify"):
+            classifier_result = classify(request)
+            span.set_attribute("llm.tier", classifier_result.tier.value)
+
+        with tracer.start_as_current_span("route"):
+            response, decision = await route(...)
+            span.set_attribute(SpanAttributes.LLM_RESPONSE_MODEL, decision.model_id)
+            span.set_attribute(SpanAttributes.LLM_USAGE_TOTAL_TOKENS, ...)
+</pre>
+
+<h3>What You Would Need to Add</h3>
+
+<table>
+  <tr><th>Package</th><th>Purpose</th></tr>
+  <tr><td><code>opentelemetry-sdk</code></td><td>Core OTel SDK — creates and manages spans</td></tr>
+  <tr><td><code>opentelemetry-exporter-otlp-proto-grpc</code></td><td>Exports spans via OTLP to Jaeger, Tempo, Datadog etc.</td></tr>
+  <tr><td><code>opentelemetry-instrumentation-fastapi</code></td><td>Auto-instruments FastAPI routes (creates spans for every request automatically)</td></tr>
+  <tr><td><code>opentelemetry-instrumentation-sqlalchemy</code></td><td>Auto-instruments DB queries (shows PostgreSQL time per span)</td></tr>
+  <tr><td><code>opentelemetry-instrumentation-redis</code></td><td>Auto-instruments Redis calls (shows Redis time per span)</td></tr>
+</table>
+
+<h3>What Backend Would Store the Spans</h3>
+
+<p>Spans are exported via the OTLP protocol. Backend options:</p>
+
+<table>
+  <tr><th>Backend</th><th>Self-hosted?</th><th>Cost</th><th>Best for</th></tr>
+  <tr><td>Grafana Tempo</td><td>Yes (Docker)</td><td>Free</td><td>Integrates with Grafana — trace data visible alongside Prometheus panels</td></tr>
+  <tr><td>Jaeger</td><td>Yes (Docker)</td><td>Free</td><td>Simple, purpose-built for trace search and flame graphs</td></tr>
+  <tr><td>Honeycomb</td><td>No (SaaS)</td><td>Free tier available</td><td>Best query UX, great for LLM cost/token analysis</td></tr>
+  <tr><td>Datadog APM</td><td>No (SaaS)</td><td>Paid</td><td>Full observability platform if already using Datadog</td></tr>
+</table>
+
+<h3>Adding Grafana Tempo to This Stack (3 Steps)</h3>
+
+<pre>
+# Step 1: Add Tempo to docker-compose.yml
+tempo:
+  image: grafana/tempo:latest
+  ports:
+    - "4317:4317"   ← OTLP gRPC receiver
+  volumes:
+    - ./tempo.yaml:/etc/tempo/tempo.yaml
+
+# Step 2: Configure Tempo as Grafana datasource
+# grafana/provisioning/datasources/datasources.yaml
+- name: Tempo
+  type: tempo
+  url: http://tempo:3200
+
+# Step 3: Configure gateway to export spans
+# app/telemetry/otel.py
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+exporter = OTLPSpanExporter(endpoint="http://tempo:4317", insecure=True)
+provider.add_span_processor(BatchSpanProcessor(exporter))
+</pre>
+
+<p>Once added, Grafana can link from a Prometheus panel (a request spike) directly to the traces that caused it — the "Explore" button on any metric panel will show individual spans.</p>
+
+<hr>
+
+<h2 id="s10"><span class="section-num">10.</span> Data Flow End to End</h2>
+
+<div class="flow">
+Client Request
+      │
+      ▼
+FastAPI /v1/chat/completions
+      │
+      ├─ proxy.py runs pipeline stages
+      │    Each stage: code runs, Prometheus counter/histogram updated inline
+      │    Example: classifier_latency_ms.observe(result.latency_ms)
+      │
+      ├─ Response sent to client
+      │    HTTP 200 with JSON body (or SSE stream)
+      │
+      └─ Background tasks fire (after response sent):
+           │
+           ├─ asyncio.create_task(tracer.write_background(trace))
+           │    └─ SQLAlchemy async INSERT → PostgreSQL traces table
+           │
+           ├─ asyncio.create_task(record_spend(user_id, actual_usd))
+           │    └─ Redis INCRBYFLOAT → budget counter
+           │
+           └─ asyncio.create_task(maybe_evaluate(...))
+                └─ 2% chance → Opus scores response → judge_scores table
+
+
+Prometheus scrape (every 15s)
+      │
+      └─ GET http://gateway:8080/metrics
+           └─ generate_latest(REGISTRY) → plain text exposition format
+                │
+                └─ Prometheus stores as time series with timestamp
+
+
+Grafana dashboard load (on page open or 30s refresh)
+      │
+      └─ PromQL query → Prometheus HTTP API
+           Example: rate(llmgw_requests_total[1m])
+                │
+                └─ Returns time series data points → rendered as panel
+</div>
+
+<hr>
+
+<h2 id="s11"><span class="section-num">11.</span> Alert Rules You Should Configure</h2>
+
+<p>These are not yet configured but should be added to <code>grafana/provisioning/alerting/rules.yaml</code>:</p>
+
+<pre>
+# grafana/provisioning/alerting/rules.yaml  (add this file)
+
+groups:
+  - name: llm-gateway
+    rules:
+
+      # Gateway is down or receiving no traffic
+      - alert: GatewayNoTraffic
+        expr: sum(rate(llmgw_requests_total[5m])) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LLM Gateway receiving zero requests for 2 minutes"
+
+      # Provider error rate too high
+      - alert: ProviderHighErrorRate
+        expr: >
+          sum by(provider) (rate(llmgw_errors_total[5m]))
+          /
+          sum by(provider) (rate(llmgw_requests_total[5m]))
+          > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Provider {{ $labels.provider }} error rate > 5%"
+
+      # Latency degraded
+      - alert: HighP99Latency
+        expr: >
+          histogram_quantile(0.99,
+            sum by(le) (rate(llmgw_request_latency_seconds_bucket[5m]))
+          ) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p99 latency > 10 seconds for 5 minutes"
+
+      # Cost spike
+      - alert: CostSpike
+        expr: sum(rate(llmgw_cost_usd_total[1h])) * 3600 > 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM API cost running at > $5/hr"
+
+      # Routing broken (cost saved drops to zero)
+      - alert: RoutingBroken
+        expr: sum(rate(llmgw_cost_saved_usd_total[10m])) == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cost savings have dropped to zero — routing classifier may be broken"
+
+      # Circuit breaker open
+      - alert: CircuitBreakerOpen
+        expr: sum(rate(llmgw_errors_total{error_type="circuit_open"}[1m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Circuit breaker is open for a provider"
+
+      # Injection attack spike
+      - alert: InjectionSpike
+        expr: sum(rate(llmgw_injection_detections_total{action="block"}[5m])) * 60 > 10
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "> 10 injection blocks per minute — possible coordinated attack"
+</pre>
+
+<hr>
+
+<h2 id="s12"><span class="section-num">12.</span> Common PromQL Queries for LLM Debugging</h2>
+
+<table>
+  <tr><th>Question</th><th>PromQL</th></tr>
+  <tr>
+    <td>Request rate per second (live)</td>
+    <td><code>sum(rate(llmgw_requests_total[1m]))</code></td>
+  </tr>
+  <tr>
+    <td>Requests per minute by tier</td>
+    <td><code>sum by(tier) (rate(llmgw_requests_total[2m])) * 60</code></td>
+  </tr>
+  <tr>
+    <td>What % of requests hit cache?</td>
+    <td><code>sum(rate(llmgw_cache_hits_total[5m])) / sum(rate(llmgw_requests_total[5m]))</code></td>
+  </tr>
+  <tr>
+    <td>p95 latency per provider</td>
+    <td><code>histogram_quantile(0.95, sum by(le, provider) (rate(llmgw_request_latency_seconds_bucket[5m])))</code></td>
+  </tr>
+  <tr>
+    <td>Running cost rate (USD/hr)</td>
+    <td><code>sum(rate(llmgw_cost_usd_total[1h])) * 3600</code></td>
+  </tr>
+  <tr>
+    <td>Cost breakdown by model</td>
+    <td><code>sum by(model) (rate(llmgw_cost_usd_total[1h])) * 3600</code></td>
+  </tr>
+  <tr>
+    <td>Tokens per minute (input vs output)</td>
+    <td><code>sum(rate(llmgw_tokens_input_total[2m])) * 60</code></td>
+  </tr>
+  <tr>
+    <td>Average compression ratio by tier</td>
+    <td><code>histogram_quantile(0.50, sum by(le, tier) (rate(llmgw_compression_ratio_bucket[5m])))</code></td>
+  </tr>
+  <tr>
+    <td>Error rate by provider</td>
+    <td><code>sum by(provider) (rate(llmgw_errors_total[5m]))</code></td>
+  </tr>
+  <tr>
+    <td>Classifier p99 latency (ms)</td>
+    <td><code>histogram_quantile(0.99, sum by(le) (rate(llmgw_classifier_latency_ms_bucket[5m])))</code></td>
+  </tr>
+  <tr>
+    <td>How much is routing saving per hour?</td>
+    <td><code>sum(rate(llmgw_cost_saved_usd_total[1h])) * 3600</code></td>
+  </tr>
+  <tr>
+    <td>Judge score p10 (worst 10% quality)</td>
+    <td><code>histogram_quantile(0.10, sum by(le) (rate(llmgw_judge_score_bucket[10m])))</code></td>
+  </tr>
+  <tr>
+    <td>Budget exceeded events per minute</td>
+    <td><code>sum by(reason) (rate(llmgw_budget_exceeded_total[5m])) * 60</code></td>
+  </tr>
+  <tr>
+    <td>Injection blocks in last hour</td>
+    <td><code>sum by(risk_level) (increase(llmgw_injection_detections_total[1h]))</code></td>
+  </tr>
+</table>
+
+<hr>
+
+<p style="color:#888;font-size:11px;margin-top:40px;">
+LLM Gateway observability documentation — Prometheus + Grafana + OpenTelemetry<br>
+Stack: prometheus_client (Python), Prometheus v2.55.1, Grafana 11.4.0<br>
+OTel GenAI semantic conventions: opentelemetry.io/docs/specs/semconv/gen-ai/
+</p>
+
+</body>
+</html>
