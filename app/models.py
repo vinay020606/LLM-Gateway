@@ -104,3 +104,14 @@ class TraceRecord(BaseModel):
     actual_usd: float = 0.0
     projected_usd: float = 0.0
     saved_usd: float = 0.0
+
+    # Security
+    injection_detected: bool = False
+    injection_risk: str = "none"
+
+    # Budget
+    budget_remaining_usd: Optional[float] = None
+
+    # Quality (LLM-as-judge)
+    judge_score: Optional[float] = None
+    judge_flagged: bool = False

@@ -16,6 +16,7 @@ from app.classifier import classify
 from app.optimizer import pipeline as opt_pipeline
 from app.rules.engine import evaluate as evaluate_rules
 from app.router import route, route_stream
+from app.security.injection import detect as detect_injection
 from app.telemetry import trace as tracer
 from app.telemetry.metrics import classifier_latency_ms, compression_ratio
 import structlog
@@ -33,7 +34,14 @@ async def handle(request: ChatCompletionRequest) -> dict:
     )
 
     try:
-        # Stage 1: Classify on ORIGINAL messages (before any compression)
+        # Stage 1: Prompt injection detection (fast regex, < 1ms)
+        inj = detect_injection(request.messages)
+        trace.injection_detected = inj.detected
+        trace.injection_risk = inj.risk_level
+        if inj.action == "block":
+            raise ValueError(f"Request blocked: prompt injection detected (risk={inj.risk_level})")
+
+        # Stage 2: Classify on ORIGINAL messages (before any compression)
         classifier_result = classify(request)
         trace.original_tokens = classifier_result.original_tokens
         trace.composite_score = classifier_result.composite_score
@@ -41,23 +49,20 @@ async def handle(request: ChatCompletionRequest) -> dict:
         trace.classifier_latency_ms = int(classifier_result.latency_ms)
         classifier_latency_ms.observe(classifier_result.latency_ms)
 
-        # Stage 2: Evaluate routing rules
-        messages_text = " ".join(
-            (m.content if isinstance(m.content, str) else "") for m in request.messages
-        )
+        # Stage 3: Evaluate routing rules
         rule_decision = evaluate_rules(
             messages=request.messages,
             latency_critical=request.latency_critical,
         )
 
-        # Stage 3: Token optimization (AFTER classification)
+        # Stage 4: Token optimization (AFTER classification)
         opt_result = await opt_pipeline.run(request, classifier_result.original_tokens)
         trace.compressed_tokens = opt_result.compressed_tokens
         trace.techniques_applied = opt_result.techniques_applied
         trace.compression_ratio = opt_result.compression_ratio
         compression_ratio.labels(tier=classifier_result.tier.value).observe(opt_result.compression_ratio)
 
-        # Stage 4: Route and call
+        # Stage 5: Route and call
         response, decision = await route(
             request=request,
             classifier=classifier_result,
@@ -116,7 +121,14 @@ async def handle_stream(request: ChatCompletionRequest) -> AsyncGenerator[str, N
     )
 
     try:
-        # Stage 1: classify on original messages
+        # Stage 1: Prompt injection detection
+        inj = detect_injection(request.messages)
+        trace.injection_detected = inj.detected
+        trace.injection_risk = inj.risk_level
+        if inj.action == "block":
+            raise ValueError(f"Request blocked: prompt injection detected (risk={inj.risk_level})")
+
+        # Stage 2: classify on original messages
         classifier_result = classify(request)
         trace.original_tokens = classifier_result.original_tokens
         trace.composite_score = classifier_result.composite_score
