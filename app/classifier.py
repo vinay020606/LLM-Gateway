@@ -1,7 +1,7 @@
 """
-8-feature complexity classifier.
+8-feature complexity classifier + task_complexity.
 Runs in-process, no network hop, target <5ms.
-Scores 0-100 → tier: simple (0-34) / medium (35-69) / complex (70-100).
+Scores 0-100 → tier: small (0-21) / medium (22-64) / large (65-100).
 """
 import re
 import time
@@ -10,16 +10,51 @@ from app.models import ChatCompletionRequest, ClassifierResult, RoutingTier
 _CODE_PATTERN = re.compile(
     r'```|def\s+\w+|function\s+\w+|class\s+\w+|import\s+\w+|#include', re.MULTILINE
 )
+
+# Detects intent to write code (request contains none yet) or design a system
+_CODE_INTENT_PATTERN = re.compile(
+    r'\b(implement|write|build|create|code)\b.{0,120}'
+    r'\b(function|class|algorithm|program|script|module|api|service|system|library|'
+    r'parser|compiler|interpreter|tree|graph|queue|stack|hash|cache|database|server|client|'
+    r'rate\s+limiter|load\s+balancer|proxy|pipeline|worker|scheduler|validator)\b'
+    r'|\b(implement|write)\s+\w+\s+(function|class|method|algorithm|data\s+structure)'
+    r'|\b(design|architect|review)\b.{0,80}'
+    r'\b(system|service|api|database|schema|architecture|infrastructure|microservice)\b',
+    re.IGNORECASE,
+)
+
 _REASONING_KEYWORDS = {
     "analyze", "analyse", "compare", "explain why", "step by step",
     "evaluate", "critique", "trade-off", "tradeoff", "pros and cons",
     "implications", "reasoning", "justify", "differentiate",
+    # Architecture / design signals
+    "design", "architect", "architecture", "system design",
+    "distributed", "scalab", "microservice", "trade off",
+    # Research / academic signals
+    "proof", "theorem", "formal", "derive", "synthesis",
+    "research", "literature", "state of the art",
+    # Debugging / review
+    "debug", "identify the bug", "race condition", "bottleneck",
+    "review this", "identify potential", "failure point",
 }
+
+# Task-depth signals: each match adds 20 to task_complexity score (capped at 100)
+_COMPLEXITY_SIGNALS = [
+    r'\bbillion\b', r'\bmillion\b', r'\bat\s+scale\b', r'\bscalab\w*\b',
+    r'\bfull\s+(implementation|balancing|solution|solution)\b',
+    r'\ball\s+(cases|rotations?|edge\s+cases?)\b',
+    r'\bdistributed\b', r'\batomic\s+operations?\b', r'\bconcurren[ct]\b',
+    r'\brace\s+condition\b',
+    r'\bformal\s+proof\b', r'\btheorem\b',
+    r'\bschema\b', r'\barchitect[ue]',
+    r'\bproduction[\s-]grade\b', r'\bfrom\s+scratch\b',
+    r'\bsliding\s+window\b', r'\bcircuit\s+breaker\b',
+]
+
 _MATH_PATTERN = re.compile(r'\d+\.?\d*|\b[A-Za-z]\s*=\s*\d|\b[∫∑∏√]\b')
 
 
 def _extract_text(messages: list) -> tuple[str, list[str]]:
-    """Return concatenated user/assistant text + list of individual message texts."""
     texts = []
     for msg in messages:
         if isinstance(msg.content, str):
@@ -44,7 +79,7 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
 
     scores: dict[str, float] = {}
 
-    # Feature 1: prompt token count (weight 0.25)
+    # Feature 1: prompt token count (weight 0.20)
     if total_tokens < 200:
         scores["token_count"] = 0
     elif total_tokens > 5000:
@@ -53,12 +88,13 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
         scores["token_count"] = (total_tokens - 200) / 48 * 100
     scores["token_count"] = min(100, scores["token_count"])
 
-    # Feature 2: conversation depth (weight 0.10)
+    # Feature 2: conversation depth (weight 0.05)
     depth = len(request.messages)
     scores["conv_depth"] = 0 if depth <= 2 else min(90, (depth - 2) * 10)
 
     # Feature 3: code presence (weight 0.20)
-    has_code = bool(_CODE_PATTERN.search(full_text))
+    # Matches existing code blocks, intent to write code, or design intent
+    has_code = bool(_CODE_PATTERN.search(full_text)) or bool(_CODE_INTENT_PATTERN.search(full_text))
     scores["code_presence"] = 80 if has_code else 0
 
     # Feature 4: reasoning keywords (weight 0.20)
@@ -75,7 +111,6 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
     # Feature 6: structured output schema (weight 0.05)
     if request.response_format and request.response_format.get("type") == "json_schema":
         schema = request.response_format.get("json_schema", {})
-        # nested schema = higher complexity
         schema_str = str(schema)
         scores["structured_output"] = 70 if len(schema_str) > 200 else 40
     else:
@@ -83,8 +118,7 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
 
     # Feature 7: math/numeric density (weight 0.05)
     math_hits = len(_MATH_PATTERN.findall(full_text))
-    token_count = max(1, total_tokens)
-    math_density = math_hits / token_count
+    math_density = math_hits / max(1, total_tokens)
     scores["math_density"] = 0 if math_density < 0.02 else min(80, math_density * 1000)
 
     # Feature 8: vision/image content (weight 0.05)
@@ -96,22 +130,28 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
     )
     scores["vision"] = 100 if has_vision else 0
 
+    # Feature 9: task complexity depth (weight 0.10)
+    # Counts explicit difficulty signals: scale, atomicity, formal proof, etc.
+    complexity_hits = sum(1 for p in _COMPLEXITY_SIGNALS if re.search(p, full_text, re.IGNORECASE))
+    scores["task_complexity"] = min(100, complexity_hits * 20)
+
     weights = {
-        "token_count":        0.25,
-        "conv_depth":         0.10,
+        "token_count":        0.20,
+        "conv_depth":         0.05,
         "code_presence":      0.20,
         "reasoning_keywords": 0.20,
         "tool_use":           0.10,
         "structured_output":  0.05,
         "math_density":       0.05,
         "vision":             0.05,
+        "task_complexity":    0.10,
     }
 
     composite = sum(scores[k] * weights[k] for k in weights)
 
-    if composite < 35:
+    if composite < 20:
         tier = RoutingTier.SMALL
-    elif composite < 70:
+    elif composite < 65:
         tier = RoutingTier.MEDIUM
     else:
         tier = RoutingTier.LARGE
@@ -120,7 +160,7 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
     if has_vision and tier == RoutingTier.SMALL:
         tier = RoutingTier.MEDIUM
 
-    # Hard override: tool use with small tier → escalate
+    # Hard override: tool use always medium+
     if request.tools and tier == RoutingTier.SMALL:
         tier = RoutingTier.MEDIUM
 
