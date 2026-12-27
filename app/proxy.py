@@ -17,6 +17,7 @@ from app.optimizer import pipeline as opt_pipeline
 from app.rules.engine import evaluate as evaluate_rules
 from app.router import route, route_stream
 from app.security.injection import detect as detect_injection
+from app.budget import check_and_reserve, record_spend
 from app.telemetry import trace as tracer
 from app.telemetry.metrics import classifier_latency_ms, compression_ratio
 import structlog
@@ -49,6 +50,11 @@ async def handle(request: ChatCompletionRequest) -> dict:
         trace.classifier_latency_ms = int(classifier_result.latency_ms)
         classifier_latency_ms.observe(classifier_result.latency_ms)
 
+        # Stage 2b: Budget + rate limit check (after classification — real token count)
+        allowed, reason = await check_and_reserve(request.user_id, classifier_result.original_tokens)
+        if not allowed:
+            raise ValueError(f"Request denied: {reason}")
+
         # Stage 3: Evaluate routing rules
         rule_decision = evaluate_rules(
             messages=request.messages,
@@ -70,6 +76,10 @@ async def handle(request: ChatCompletionRequest) -> dict:
             rule_decision=rule_decision,
             trace=trace,
         )
+
+        # Record actual spend (background — never blocks response)
+        if request.user_id and trace.actual_usd > 0:
+            asyncio.create_task(record_spend(request.user_id, trace.actual_usd))
 
         # Stage 5: Return response with gateway headers
         total_ms = int((time.perf_counter() - t0) * 1000)
@@ -136,7 +146,12 @@ async def handle_stream(request: ChatCompletionRequest) -> AsyncGenerator[str, N
         trace.classifier_latency_ms = int(classifier_result.latency_ms)
         classifier_latency_ms.observe(classifier_result.latency_ms)
 
-        # Stage 2: routing rules
+        # Stage 2b: budget + rate limit
+        allowed, reason = await check_and_reserve(request.user_id, classifier_result.original_tokens)
+        if not allowed:
+            raise ValueError(f"Request denied: {reason}")
+
+        # Stage 3: routing rules
         rule_decision = evaluate_rules(
             messages=request.messages,
             latency_critical=request.latency_critical,

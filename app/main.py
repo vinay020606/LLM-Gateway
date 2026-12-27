@@ -108,6 +108,15 @@ async def reload_rules():
     return {"status": "reloaded"}
 
 
+@app.get("/admin/budget/{user_id}")
+async def user_budget(user_id: str):
+    from app.budget import get_spend
+    data = await get_spend(user_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="User not found or no spend recorded")
+    return data
+
+
 @app.get("/admin/providers")
 async def list_providers():
     from app.providers.registry import _DEFAULT_PROVIDERS

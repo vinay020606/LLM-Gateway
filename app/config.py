@@ -24,8 +24,10 @@ class Settings(BaseSettings):
     exact_cache_ttl_seconds: int = 3600
     semantic_cache_ttl_seconds: int = 7200
 
-    # Budget
+    # Budget + rate limiting
     default_user_budget_usd: float = 5.0
+    budget_enforcement_enabled: bool = True
+    rpm_limit: int = 60
 
     # Token optimization thresholds
     compression_trigger_ratio: float = 0.70
