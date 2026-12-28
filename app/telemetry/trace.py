@@ -13,6 +13,7 @@ logger = structlog.get_logger()
 
 
 async def write(record: TraceRecord) -> str:
+    import json
     trace_id = record.trace_id or str(uuid.uuid4())
     try:
         engine = await get_engine()
@@ -27,7 +28,10 @@ async def write(record: TraceRecord) -> str:
                         prompt_tokens, completion_tokens, ttft_ms, total_latency_ms,
                         finish_reason, error,
                         actual_usd, projected_usd, saved_usd,
-                        injection_detected, injection_risk, budget_remaining_usd
+                        injection_detected, injection_risk, budget_remaining_usd,
+                        parent_trace_id,
+                        prompt_payload, response_payload, compressed_prompt_payload, pii_in_payload,
+                        cache_lookup_ms, optimizer_ms
                     ) VALUES (
                         :trace_id, :session_id, :user_id, :tag,
                         :original_tokens, :composite_score, :tier, :classifier_latency_ms,
@@ -36,7 +40,10 @@ async def write(record: TraceRecord) -> str:
                         :prompt_tokens, :completion_tokens, :ttft_ms, :total_latency_ms,
                         :finish_reason, :error,
                         :actual_usd, :projected_usd, :saved_usd,
-                        :injection_detected, :injection_risk, :budget_remaining_usd
+                        :injection_detected, :injection_risk, :budget_remaining_usd,
+                        :parent_trace_id,
+                        :prompt_payload::jsonb, :response_payload, :compressed_prompt_payload::jsonb, :pii_in_payload,
+                        :cache_lookup_ms, :optimizer_ms
                     )
                 """),
                 {
@@ -68,6 +75,13 @@ async def write(record: TraceRecord) -> str:
                     "injection_detected": record.injection_detected,
                     "injection_risk": record.injection_risk,
                     "budget_remaining_usd": record.budget_remaining_usd,
+                    "parent_trace_id": record.parent_trace_id,
+                    "prompt_payload": json.dumps(record.prompt_payload) if record.prompt_payload is not None else None,
+                    "response_payload": record.response_payload,
+                    "compressed_prompt_payload": json.dumps(record.compressed_prompt_payload) if record.compressed_prompt_payload is not None else None,
+                    "pii_in_payload": record.pii_in_payload,
+                    "cache_lookup_ms": record.cache_lookup_ms,
+                    "optimizer_ms": record.optimizer_ms,
                 },
             )
             await conn.commit()

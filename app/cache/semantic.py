@@ -5,6 +5,7 @@ Hit threshold: 0.95 (configurable). ~5-50ms lookup.
 """
 import hashlib
 import json
+import re
 import time
 from typing import Optional
 from datetime import datetime, timedelta, UTC
@@ -23,6 +24,19 @@ _TIME_SENSITIVE_PATTERNS = [
     "current weather", "stock price", "live score",
 ]
 
+# Context-reference patterns — query refers to something in the current conversation,
+# so a cached answer from a different session would be semantically wrong.
+_CONTEXT_REFERENCE_RE = re.compile(
+    r'^\s*(fix|change|update|modify|improve|rewrite|simplify|expand|explain|summarize|translate)\s+'
+    r'(it|this|that|the\s+(above|previous|last|code|answer|response|output|result))\b'
+    r'|\b(it|this|that)\s+(again|more|better|shorter|longer|differently|instead)\b'
+    r'|\b(the\s+)?(previous|last|above)\s+(answer|response|code|output|result|version)\b'
+    r'|^(continue|go on|keep going|and\?|then what\??|next\??|more\??|why\??|how\??|what else\??)\s*\.?\s*$'
+    r'|\bdo (it|that|this) again\b'
+    r'|\b(same|similar)\s+(but|except|with|without)\b',
+    re.IGNORECASE,
+)
+
 
 def _get_embedder() -> TextEmbedding:
     global _embedder
@@ -35,6 +49,12 @@ def _get_embedder() -> TextEmbedding:
 def _is_time_sensitive(text: str) -> bool:
     lower = text.lower()
     return any(pat in lower for pat in _TIME_SENSITIVE_PATTERNS)
+
+
+def _is_context_reference(text: str) -> bool:
+    """True when the query refers to something from the current conversation.
+    Serving a cached hit from another session would produce a wrong answer."""
+    return bool(_CONTEXT_REFERENCE_RE.search(text))
 
 
 def _embed(text: str) -> list[float]:
@@ -60,7 +80,7 @@ def _last_user_message(messages: list) -> str:
 async def get(model: str, messages: list) -> Optional[dict]:
     settings = get_settings()
     last_user = _last_user_message(messages)
-    if not last_user or _is_time_sensitive(last_user):
+    if not last_user or _is_time_sensitive(last_user) or _is_context_reference(last_user):
         return None
     try:
         embedding = _embed(last_user)
@@ -95,7 +115,7 @@ async def get(model: str, messages: list) -> Optional[dict]:
 async def set(model: str, messages: list, response: dict, ttl_seconds: int | None = None) -> None:
     settings = get_settings()
     last_user = _last_user_message(messages)
-    if not last_user or _is_time_sensitive(last_user):
+    if not last_user or _is_time_sensitive(last_user) or _is_context_reference(last_user):
         return
     try:
         embedding = _embed(last_user)

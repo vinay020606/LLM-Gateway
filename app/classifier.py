@@ -149,8 +149,13 @@ def classify(request: ChatCompletionRequest) -> ClassifierResult:
 
     composite = sum(scores[k] * weights[k] for k in weights)
 
-    if composite < 20:
+    # Uncertainty zone (15–25): score is near the small/medium boundary.
+    # When uncertain, route up — cost of one over-routed request is far lower
+    # than cost of a bad response from under-routing a genuinely complex prompt.
+    if composite < 15:
         tier = RoutingTier.SMALL
+    elif composite < 25:
+        tier = RoutingTier.MEDIUM   # near-boundary → conservative
     elif composite < 65:
         tier = RoutingTier.MEDIUM
     else:

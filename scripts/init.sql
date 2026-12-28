@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS traces (
     tag             TEXT,
     created_at      TIMESTAMPTZ DEFAULT NOW(),
 
+    -- Distributed tracing
+    parent_trace_id TEXT,
+
     -- Classifier
     original_tokens     INTEGER,
     composite_score     INTEGER,
@@ -39,6 +42,10 @@ CREATE TABLE IF NOT EXISTS traces (
     compressed_tokens   INTEGER,
     techniques_applied  TEXT[],
     compression_ratio   FLOAT,
+
+    -- Latency breakdown
+    cache_lookup_ms     INTEGER DEFAULT 0,
+    optimizer_ms        INTEGER DEFAULT 0,
 
     -- Routing
     method          INTEGER,
@@ -65,7 +72,13 @@ CREATE TABLE IF NOT EXISTS traces (
     injection_risk      TEXT DEFAULT 'none',
 
     -- Budget
-    budget_remaining_usd FLOAT
+    budget_remaining_usd FLOAT,
+
+    -- Payload storage (PII masked when pii_in_payload=true)
+    pii_in_payload          BOOLEAN DEFAULT FALSE,
+    prompt_payload          JSONB,
+    response_payload        TEXT,
+    compressed_prompt_payload JSONB
 );
 
 CREATE INDEX IF NOT EXISTS idx_traces_created ON traces (created_at DESC);
@@ -83,6 +96,31 @@ CREATE TABLE IF NOT EXISTS judge_scores (
 
 CREATE INDEX IF NOT EXISTS idx_judge_flagged ON judge_scores (flagged, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_judge_model ON judge_scores (model_id, created_at DESC);
+
+-- User feedback on responses
+CREATE TABLE IF NOT EXISTS feedback (
+    id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    trace_id    TEXT NOT NULL,
+    user_id     TEXT,
+    rating      INTEGER CHECK (rating BETWEEN 1 AND 5),
+    comment     TEXT,
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_trace ON feedback (trace_id);
+CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback (created_at DESC);
+
+-- API key authentication
+CREATE TABLE IF NOT EXISTS api_keys (
+    id          UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    key_hash    TEXT UNIQUE NOT NULL,
+    user_id     TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    is_active   BOOLEAN DEFAULT TRUE,
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys (key_hash) WHERE is_active = TRUE;
 
 -- Routing rules
 CREATE TABLE IF NOT EXISTS routing_rules (

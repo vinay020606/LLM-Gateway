@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     exact_cache_ttl_seconds: int = 3600
     semantic_cache_ttl_seconds: int = 7200
 
+    # Authentication (opt-in — set to true once api_keys table is seeded)
+    auth_enabled: bool = False
+
     # Budget + rate limiting
     default_user_budget_usd: float = 5.0
     budget_enforcement_enabled: bool = True

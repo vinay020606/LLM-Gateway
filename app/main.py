@@ -5,17 +5,18 @@ Zero app changes required: just swap the base URL.
 import os
 import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, Header, Query
+from fastapi import FastAPI, HTTPException, Request, Header, Query, Depends
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from starlette.responses import Response
 import structlog
 
 from app.config import get_settings
-from app.models import ChatCompletionRequest
+from app.models import ChatCompletionRequest, FeedbackRequest, ApiKeyCreateRequest
 from app.proxy import handle, handle_stream
 from app.rules.engine import load_rules
 from app.db import close_engine
+from app.security.auth import require_api_key, generate_key
 
 logger = structlog.get_logger()
 
@@ -55,10 +56,15 @@ async def chat_completions(
     x_session_id: str | None = Header(None),
     x_tag: str | None = Header(None),
     x_latency_critical: str | None = Header(None),
+    traceparent: str | None = Header(None),  # W3C distributed trace context
+    resolved_user: str | None = Depends(require_api_key),
 ):
-    # Inject gateway headers into request
-    if x_user_id:
+    # Auth-resolved user_id takes precedence over header (when auth enabled)
+    if resolved_user:
+        body.user_id = resolved_user
+    elif x_user_id:
         body.user_id = x_user_id
+
     if x_session_id:
         body.session_id = x_session_id
     if x_tag:
@@ -71,7 +77,7 @@ async def chat_completions(
     # All bookkeeping (cost, trace, cache write) runs in background after [DONE].
     if body.stream:
         return StreamingResponse(
-            handle_stream(body),
+            handle_stream(body, parent_trace_id=traceparent),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -81,7 +87,7 @@ async def chat_completions(
         )
 
     try:
-        response = await handle(body)
+        response = await handle(body, parent_trace_id=traceparent)
         return JSONResponse(content=response)
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
@@ -169,3 +175,123 @@ async def list_providers():
          "cost_per_m_input": p.cost_per_m_input, "context_window": p.context_window}
         for p in _DEFAULT_PROVIDERS
     ]
+
+
+@app.post("/v1/feedback")
+async def submit_feedback(body: FeedbackRequest):
+    """Record user feedback (thumbs-up/down or 1-5 rating) for a trace."""
+    from app.db import get_engine
+    from app.telemetry.metrics import user_feedback_total
+    from sqlalchemy import text
+    try:
+        engine = await get_engine()
+        async with engine.begin() as conn:
+            await conn.execute(text("""
+                INSERT INTO feedback (trace_id, user_id, rating, comment)
+                VALUES (:trace_id, :user_id, :rating, :comment)
+            """), {
+                "trace_id": body.trace_id,
+                "user_id": None,  # populated from auth when enabled
+                "rating": body.rating,
+                "comment": body.comment,
+            })
+        user_feedback_total.labels(rating=str(body.rating)).inc()
+        return {"status": "recorded", "trace_id": body.trace_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/admin/judge/stats")
+async def judge_stats(period: str = Query("24h", description="1h | 24h | 7d")):
+    """Aggregate LLM-as-judge scores — exposes the underrouting signal."""
+    from app.db import get_engine
+    from sqlalchemy import text
+    period_map = {"1h": "1 hour", "24h": "24 hours", "7d": "7 days"}
+    interval = period_map.get(period, "24 hours")
+    try:
+        engine = await get_engine()
+        async with engine.connect() as conn:
+            row = (await conn.execute(text(f"""
+                SELECT
+                    COUNT(*)                                          AS total_evaluations,
+                    SUM(CASE WHEN flagged THEN 1 ELSE 0 END)         AS flagged_count,
+                    ROUND(AVG(score)::numeric, 2)                    AS avg_score,
+                    ROUND(MIN(score)::numeric, 2)                    AS min_score,
+                    ROUND(MAX(score)::numeric, 2)                    AS max_score,
+                    ROUND(
+                        SUM(CASE WHEN flagged THEN 1 ELSE 0 END)::numeric
+                        / NULLIF(COUNT(*), 0) * 100, 1
+                    )                                                 AS underroute_pct
+                FROM judge_scores
+                WHERE created_at > NOW() - INTERVAL '{interval}'
+            """))).fetchone()
+
+            by_model = (await conn.execute(text(f"""
+                SELECT model_id,
+                       COUNT(*) AS evals,
+                       ROUND(AVG(score)::numeric, 2) AS avg_score,
+                       SUM(CASE WHEN flagged THEN 1 ELSE 0 END) AS flagged
+                FROM judge_scores
+                WHERE created_at > NOW() - INTERVAL '{interval}'
+                GROUP BY model_id
+                ORDER BY avg_score
+            """))).fetchall()
+
+        return {
+            "period": period,
+            "summary": {
+                "total_evaluations": int(row.total_evaluations or 0),
+                "flagged_count": int(row.flagged_count or 0),
+                "avg_score": float(row.avg_score or 0),
+                "min_score": float(row.min_score or 0),
+                "max_score": float(row.max_score or 0),
+                "underroute_pct": float(row.underroute_pct or 0),
+            },
+            "by_model": [
+                {"model": r.model_id, "evals": r.evals,
+                 "avg_score": float(r.avg_score or 0), "flagged": r.flagged}
+                for r in by_model
+            ],
+            "note": "flagged = score < 6.0 (potential underrouting — complex prompt sent to small model)",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/admin/api-keys")
+async def create_api_key(body: ApiKeyCreateRequest):
+    """Create a new API key. The raw key is returned ONCE — only the hash is stored."""
+    from app.db import get_engine
+    from sqlalchemy import text
+    import uuid
+    raw_key, key_hash = generate_key()
+    key_id = str(uuid.uuid4())
+    user_id = f"key_{key_id[:8]}"
+    try:
+        engine = await get_engine()
+        async with engine.begin() as conn:
+            await conn.execute(text("""
+                INSERT INTO api_keys (id, key_hash, user_id, description)
+                VALUES (:id, :hash, :user_id, :desc)
+            """), {"id": key_id, "hash": key_hash, "user_id": user_id, "desc": body.description})
+        return {"key": raw_key, "user_id": user_id, "key_id": key_id,
+                "warning": "Save this key — it will not be shown again"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/admin/api-keys/{key_id}")
+async def revoke_api_key(key_id: str):
+    """Revoke an API key by ID."""
+    from app.db import get_engine
+    from sqlalchemy import text
+    try:
+        engine = await get_engine()
+        async with engine.begin() as conn:
+            result = await conn.execute(
+                text("UPDATE api_keys SET is_active = FALSE WHERE id = :id"),
+                {"id": key_id}
+            )
+        return {"revoked": result.rowcount > 0, "key_id": key_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Any, Optional
+from typing import Any, Optional, List
 from enum import Enum
 
 
@@ -115,3 +115,26 @@ class TraceRecord(BaseModel):
     # Quality (LLM-as-judge)
     judge_score: Optional[float] = None
     judge_flagged: bool = False
+
+    # Distributed tracing
+    parent_trace_id: Optional[str] = None
+
+    # Payload storage (None when PII detected — stored masked otherwise)
+    prompt_payload: Optional[list] = None
+    response_payload: Optional[str] = None
+    compressed_prompt_payload: Optional[list] = None
+    pii_in_payload: bool = False
+
+    # Latency breakdown
+    cache_lookup_ms: int = 0
+    optimizer_ms: int = 0
+
+
+class FeedbackRequest(BaseModel):
+    trace_id: str
+    rating: int = Field(..., ge=1, le=5)
+    comment: Optional[str] = None
+
+
+class ApiKeyCreateRequest(BaseModel):
+    description: str = ""

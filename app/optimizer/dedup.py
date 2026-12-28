@@ -41,7 +41,8 @@ def deduplicate(messages: list, threshold: float | None = None) -> tuple[list, i
     settings = get_settings()
     threshold = threshold or settings.dedup_similarity_threshold
 
-    if len(messages) <= 2:
+    # system + user + 1 assistant = 3 messages — nothing can be a duplicate
+    if len(messages) <= 3:
         return messages, 0
 
     import numpy as np  # lazy import

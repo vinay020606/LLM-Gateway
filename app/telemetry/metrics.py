@@ -2,7 +2,7 @@
 Prometheus metrics — aligns with OpenTelemetry GenAI semantic conventions.
 Exposed at GET /metrics.
 """
-from prometheus_client import Counter, Histogram, CollectorRegistry
+from prometheus_client import Counter, Histogram, Gauge, CollectorRegistry
 
 REGISTRY = CollectorRegistry()
 
@@ -105,5 +105,19 @@ judge_scores = Histogram(
     "LLM-as-judge quality scores for small-tier responses",
     ["model"],
     buckets=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    registry=REGISTRY,
+)
+
+judge_underrouted_total = Counter(
+    "llmgw_judge_underrouted_total",
+    "Requests flagged by LLM-as-judge as potentially underrouted (score < 6)",
+    ["model"],
+    registry=REGISTRY,
+)
+
+user_feedback_total = Counter(
+    "llmgw_user_feedback_total",
+    "User feedback submissions by rating bucket",
+    ["rating"],
     registry=REGISTRY,
 )

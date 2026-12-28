@@ -1,0 +1,190 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: LLM Gateway
+    folder: LLM Gateway Alerts
+    interval: 1m
+    rules:
+
+      # ── Provider errors ────────────────────────────────────────────────────
+      - uid: llmgw_high_error_rate
+        title: High Provider Error Rate
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: sum(rate(llmgw_errors_total[5m]))
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [0.5] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 2m
+        annotations:
+          summary: "Provider error rate > 0.5 req/s for 2m"
+          description: "Check circuit breaker status at /admin/circuit-breakers"
+        labels:
+          severity: warning
+
+      # ── Circuit breaker opened ─────────────────────────────────────────────
+      - uid: llmgw_circuit_open
+        title: Provider Circuit Breaker Opened
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 120, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: increase(llmgw_errors_total[2m]) >= 3
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [0] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: "A provider accumulated 3+ errors — circuit may be open"
+          description: "Check /admin/circuit-breakers for open circuits"
+        labels:
+          severity: critical
+
+      # ── Budget exceeded ────────────────────────────────────────────────────
+      - uid: llmgw_budget_exceeded
+        title: Users Hitting Budget Limits
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: increase(llmgw_budget_exceeded_total[5m])
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [5] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: ">5 budget-exceeded events in 5 minutes"
+          description: "Multiple users hitting daily spend or RPM limits"
+        labels:
+          severity: warning
+
+      # ── Injection attacks ──────────────────────────────────────────────────
+      - uid: llmgw_injection_spike
+        title: Prompt Injection Attack Spike
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: increase(llmgw_injection_detections_total{action="block"}[5m])
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [10] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: ">10 high-risk injection attempts blocked in 5m"
+          description: "Possible coordinated attack. Review traces with injection_risk=high"
+        labels:
+          severity: critical
+
+      # ── Cost spike ─────────────────────────────────────────────────────────
+      - uid: llmgw_cost_spike
+        title: Unusual Cost Spike
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: increase(llmgw_cost_usd_total[1h])
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [10] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: "LLM API spend > $10 in the last hour"
+          description: "Check /admin/spend?period=1h&by=user for the top spenders"
+        labels:
+          severity: warning
+
+      # ── Underrouting detected (judge feedback) ─────────────────────────────
+      - uid: llmgw_underrouting
+        title: Classifier Underrouting Detected
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: increase(llmgw_judge_underrouted_total[1h])
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [10] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: ">10 requests flagged as underrouted in the last hour"
+          description: "Classifier may need threshold recalibration. Check GET /admin/judge/stats"
+        labels:
+          severity: warning
+
+      # ── High p99 latency ───────────────────────────────────────────────────
+      - uid: llmgw_high_latency
+        title: High p99 Request Latency
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus-llmgw
+            model:
+              expr: histogram_quantile(0.99, sum(rate(llmgw_request_latency_seconds_bucket[5m])) by (le))
+              instant: true
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              conditions:
+                - { evaluator: { type: gt, params: [10] }, operator: { type: and }, query: { params: [A] } }
+        noDataState: OK
+        execErrState: Alerting
+        for: 3m
+        annotations:
+          summary: "p99 latency > 10s for 3 minutes"
+          description: "Check provider health and cache hit rate"
+        labels:
+          severity: warning

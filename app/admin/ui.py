@@ -48,6 +48,7 @@ pre{background:#f5f5f5;border:1px solid #ccc;border-left:3px solid #111;padding:
 
 <div class="tabs">
   <div class="tab active" onclick="showTab('spend')">Spend</div>
+  <div class="tab" onclick="showTab('quality')">Quality</div>
   <div class="tab" onclick="showTab('providers')">Providers</div>
   <div class="tab" onclick="showTab('breakers')">Circuit Breakers</div>
   <div class="tab" onclick="showTab('health')">Health</div>
@@ -64,6 +65,20 @@ pre{background:#f5f5f5;border:1px solid #ccc;border-left:3px solid #111;padding:
   <table><thead><tr><th>Group</th><th>Requests</th><th>Cost (USD)</th><th>Saved (USD)</th><th>Tokens</th><th>Avg Latency</th><th>Cache Hit %</th></tr></thead>
   <tbody id="spend-rows"></tbody></table>
   <div id="spend-error" class="error"></div>
+</div>
+
+<!-- QUALITY TAB -->
+<div id="tab-quality" class="panel">
+  <div class="controls">
+    <select id="q-period"><option value="1h">Last 1h</option><option value="24h" selected>Last 24h</option><option value="7d">Last 7d</option></select>
+    <button onclick="loadQuality()">Load</button>
+  </div>
+  <div id="quality-stats" class="stat-row"></div>
+  <h3 style="font-size:12px;text-transform:uppercase;letter-spacing:0.08em;margin:16px 0 8px">By Model</h3>
+  <table><thead><tr><th>Model</th><th>Evaluations</th><th>Avg Score</th><th>Flagged (score &lt; 6)</th></tr></thead>
+  <tbody id="quality-rows"></tbody></table>
+  <p style="font-size:11px;color:#555;margin-top:12px">Judge evaluates 2% of small-tier responses using Claude Opus. Score &lt; 6 = potential underrouting (complex prompt sent to small model).</p>
+  <div id="quality-error" class="error"></div>
 </div>
 
 <!-- PROVIDERS TAB -->
@@ -88,8 +103,9 @@ pre{background:#f5f5f5;border:1px solid #ccc;border-left:3px solid #111;padding:
 <script>
 const BASE = '';
 
+const TAB_MAP = {'spend':'spend','quality':'quality','providers':'providers','breakers':'breakers','health':'health'};
 function showTab(name) {
-  document.querySelectorAll('.tab').forEach((t,i) => t.classList.toggle('active', t.textContent.toLowerCase().includes(name)));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.textContent.trim().toLowerCase().replace(/\s+/g,'-') === name || t.getAttribute('onclick') === `showTab('${name}')`));
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
 }
@@ -160,6 +176,33 @@ async function loadHealth() {
     document.getElementById('health-content').textContent = JSON.stringify(d, null, 2);
     ts();
   } catch(e) {}
+}
+
+async function loadQuality() {
+  const period = document.getElementById('q-period').value;
+  document.getElementById('quality-error').textContent = '';
+  try {
+    const r = await fetch(`${BASE}/admin/judge/stats?period=${period}`);
+    const d = await r.json();
+    const s = d.summary;
+    const flagPct = s.total_evaluations > 0 ? (s.flagged_count / s.total_evaluations * 100).toFixed(1) : '0.0';
+    document.getElementById('quality-stats').innerHTML = `
+      <div class="stat"><div class="stat-label">Evaluations</div><div class="stat-value">${s.total_evaluations}</div><div class="stat-sub">2% sample of small-tier</div></div>
+      <div class="stat"><div class="stat-label">Avg Score</div><div class="stat-value">${s.avg_score.toFixed(1)}/10</div></div>
+      <div class="stat"><div class="stat-label">Min Score</div><div class="stat-value">${s.min_score.toFixed(1)}</div></div>
+      <div class="stat"><div class="stat-label">Flagged</div><div class="stat-value" style="color:${s.flagged_count > 0 ? '#c00' : 'inherit'}">${s.flagged_count}</div><div class="stat-sub">${flagPct}% of evals</div></div>
+      <div class="stat"><div class="stat-label">Underroute Rate</div><div class="stat-value" style="color:${s.underroute_pct > 10 ? '#c00' : 'inherit'}">${s.underroute_pct.toFixed(1)}%</div><div class="stat-sub">threshold: &gt;10% = recalibrate</div></div>
+    `;
+    document.getElementById('quality-rows').innerHTML = d.by_model.map(m => `
+      <tr>
+        <td>${m.model}</td>
+        <td>${m.evals}</td>
+        <td style="color:${m.avg_score < 6 ? '#c00' : m.avg_score >= 8 ? '#060' : 'inherit'}">${m.avg_score.toFixed(1)}</td>
+        <td style="color:${m.flagged > 0 ? '#c00' : 'inherit'}">${m.flagged}</td>
+      </tr>
+    `).join('');
+    ts();
+  } catch(e) { document.getElementById('quality-error').textContent = 'Error: ' + e.message; }
 }
 
 loadSpend();

@@ -19,7 +19,7 @@ import litellm
 import structlog
 from app.db import get_engine
 from sqlalchemy import text
-from app.telemetry.metrics import judge_scores as judge_score_histogram
+from app.telemetry.metrics import judge_scores as judge_score_histogram, judge_underrouted_total
 
 logger = structlog.get_logger()
 
@@ -102,7 +102,7 @@ async def _evaluate(
 
         flagged = score < UNDERROUTE_THRESHOLD
 
-        engine = get_engine()
+        engine = await get_engine()
         async with engine.begin() as conn:
             await conn.execute(text("""
                 INSERT INTO judge_scores (trace_id, model_id, score, flagged, created_at)
@@ -113,6 +113,8 @@ async def _evaluate(
                    "score": score, "flagged": flagged})
 
         judge_score_histogram.labels(model=model_id).observe(score)
+        if flagged:
+            judge_underrouted_total.labels(model=model_id).inc()
         logger.info("judge_scored", trace_id=trace_id, score=score, flagged=flagged)
 
     except Exception as e:
